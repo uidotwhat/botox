@@ -371,6 +371,24 @@ namespace n_es
 	}
 	inline float speed_xy( const v3& v ) { return sqrtf( v.x * v.x + v.y * v.y ); }
 
+	// Invert air acceleration for a chosen closing speed, spending the
+	// remaining input along the ledge in the current direction of travel.
+	template < class W >
+	bool strafe_to( const W& w, const edge_t& f, const st_t& s, float target, mv_t& mv )
+	{
+		const float travel = along( f, s.v ), c0 = closing( f, s.v );
+		const float crop = s.duck ? k_duck_crop : 1.f;
+		const float cap = std::min( k_wish_max * crop, w.max_speed );
+		const auto wish = n_tb::wallstrafe::aligned_wish( c0, fabsf( travel ), target - c0, cap, w.k_acc );
+		if ( wish.along <= 0.f )
+			return false;
+		const float forward = travel < 0.f ? -wish.along : wish.along;
+		const float x = -f.n.x * wish.into - f.n.y * forward;
+		const float y = -f.n.y * wish.into + f.n.x * forward;
+		mv = { atan2f( y, x ) * k_rad, std::min( k_wish_max, hypotf( x, y ) / crop ), s.duck };
+		return true;
+	}
+
 	// Keep the proven crossing's normal motion and spend spare acceleration
 	// along the edge. A faster miss, landing or outward kick never replaces it.
 	template < class W >
@@ -386,18 +404,17 @@ namespace n_es
 			return original;
 
 		const float sign = travel < 0.f ? -1.f : 1.f;
-		const float crop = s.duck ? k_duck_crop : 1.f;
-		const float cap = std::min( k_wish_max * crop, w.max_speed );
-		const float c0 = closing( f, s.v ), target = closing( f, base.v );
+		const float target = closing( f, base.v );
 		const float tolerance = 2.f * face_ulp( f, base.o );
 		float fastest = sign * along( f, base.v );
 		mv_t best = original;
-		const auto test = [ & ]( float into, float forward ) {
-			if ( w.sims_left( ) <= 0 || forward <= 0.f )
-				return;
-			const float x = -f.n.x * into - f.n.y * sign * forward;
-			const float y = -f.n.y * into + f.n.x * sign * forward;
-			const mv_t candidate{ atan2f( y, x ) * k_rad, std::min( k_wish_max, hypotf( x, y ) / crop ), s.duck };
+		// Adjacent rounding intervals matter on diagonal brushes.
+		for ( float offset : { 0.f, -0.5f, 0.5f, -1.f, 1.f } ) {
+			if ( w.sims_left( ) <= 0 )
+				break;
+			mv_t candidate;
+			if ( !strafe_to( w, f, s, target + offset * tolerance / w.dt, candidate ) )
+				continue;
 			w.reset( );
 			const st_t end = w.sim( candidate );
 			const float gained = sign * along( f, end.v );
@@ -407,14 +424,6 @@ namespace n_es
 				best = candidate;
 				fastest = gained;
 			}
-		};
-		// Adjacent rounding intervals matter on diagonal brushes.
-		for ( float offset : { 0.f, -0.5f, 0.5f, -1.f, 1.f } ) {
-			if ( w.sims_left( ) <= 0 )
-				break;
-			const float delta = target - c0 + offset * tolerance / w.dt;
-			const auto wish = n_tb::wallstrafe::aligned_wish( c0, fabsf( travel ), delta, cap, w.k_acc );
-			test( wish.into, wish.along );
 		}
 		return best;
 	}
@@ -442,6 +451,36 @@ namespace n_es
 		}
 		const float g = gap( e, s.o, h );
 		const float cs  = std::clamp( g / w.dt, lim_lo, lim_hi );
+		// If prediction time is short, use the expected split at the top
+		// to rank diagonal presses. Only an engine-confirmed pin may win.
+		if ( box( e ) && g > 0.f && g < k_eps && s.o.z > e.top + k_eps && s.o.z + ( s.v.z + w.pin ) * w.dt <= e.top &&
+		     fabsf( e.n.x ) < 0.9999f && fabsf( e.n.y ) < 0.9999f && w.sims_left( ) <= 32 ) {
+			const float fraction = ( s.o.z - e.top - k_eps ) / ( -( s.v.z + w.pin ) * w.dt );
+			const float hit = w.dt * fraction;
+			const float step = u / w.dt;
+			const float along_step = ( along( e, s.v ) >= 0.f ? -0.375f : 0.375f ) * step;
+			int probes = 0;
+			for ( int i = 0; i < 48 && probes < 6 && w.sims_left( ) > 4; ++i ) {
+				const float al = along_step * static_cast< float >( i );
+				for ( int j = -8; j <= 8; ++j ) {
+					const float c = cs + static_cast< float >( j ) * step * 0.125f;
+					const float x = s.v.x + ( ( c0 - c ) * e.n.x - al * e.n.y );
+					const float y = s.v.y + ( ( c0 - c ) * e.n.y + al * e.n.x );
+					const v3 whole = mk( s.o.x + x * w.dt, s.o.y + y * w.dt, 0.f );
+					const v3 split = mk( ( s.o.x + x * hit ) + x * ( w.dt - hit ), ( s.o.y + y * hit ) + y * ( w.dt - hit ), 0.f );
+					if ( gap( e, whole, h ) > 0.f || gap( e, split, h ) <= 0.f )
+						continue;
+					const mv_t candidate = press_along( w, e, s.v, c, al, s.duck );
+					++probes;
+					from( );
+					if ( verdict( w, e, h, w.sim( candidate ), vxy0 ) == k_pin ) {
+						out = candidate;
+						return true;
+					}
+					break;
+				}
+			}
+		}
 		// Moving out from over the top: cross the side plane after hitting
 		// the top but before tick end. Test the interior of that window too,
 		// since rounded prop contacts need not follow a monotone boundary.
@@ -1563,20 +1602,23 @@ namespace n_es
 		};
 
 		if ( e.riding ) {
-			mv_t mv;
+			mv_t mv, lift;
+			bool can_lift = false;
 			const bool diagonal = fabsf( f.n.x ) <= 0.9999f && fabsf( f.n.y ) <= 0.9999f;
-			if ( !in.eb_guide && find_pin( w, f, h, s, [ & ] { w.reset( ); }, e.u, mv, in.advanced && diagonal ? 2 : 0, in.advanced ) )
-				return own( 'C', mv, true );
+			// Prepare the second crossing before an immediate re-pin search
+			// can spend the whole prediction budget on a narrow miss.
 			/* standing: an air duck lifts the feet 9 ( FinishDuck ), the fall back is a second arrival. the sim says if the engine lets the duck in.
 			   never on a vphysics top: its fall back crosses 0.24u up, beside only ( log 22:09: 8 prop lifts, 0 second pins; 96 beside arrival sims
 			   on vphysics tops, 0 pins ) */
-			/* closing 0 first, then 1..3 ulps out ( the drop's freeze steps ): a diagonal pin leaves the hull corner on the plane ( gap -8e-6 ), the
-			   lift there reads over the top. lab 135 deg stand 39 -> 2nd pins */
+			/* A diagonal pin can leave the hull corner just inside the plane.
+			   Try the guide's standoff and a few small outward nudges too. */
 			if ( in.stance && !in.eb_guide && !s.duck && !vphys( f ) ) {
 				const hull_t hd = w.hull( true );
-				/* a refused duck / no crossing reads the same every j: stop there. steps keep one sim for the drop ( its freeze check ) */
-				for ( int j = 0; j <= 3 && w.sims_left( ) > ( j ? 1 : 0 ); ++j ) {
-					const mv_t up = press( w, f, e.cl, -e.u * static_cast< float >( j ) / w.dt, true );
+				/* A refused duck or missing crossing is independent of the press. */
+				for ( float target : { 0.f, ( e.g - e.hs ) / w.dt, -e.u / w.dt, -2.f * e.u / w.dt, -3.f * e.u / w.dt } ) {
+					if ( w.sims_left( ) <= 1 )
+						break;
+					const mv_t up = press( w, f, e.cl, target, true );
 					w.reset( );
 					const st_t e1 = w.sim( up );
 					int k1        = -1;
@@ -1585,7 +1627,7 @@ namespace n_es
 						break;
 					/* the ledge is still there where the lift comes back down ( top, face, no floor ): else the lift only carries you past its end
 					   onto whatever is there ( lab mirage -264: diagonal into the corner wall's top = 13 / 64 lifted then stood; log 11-29 -144
-					   A P U H/u x5 into the block at x -360 ). same every j */
+					   A P U H/u x5 into the block at x -360 ). */
 					const float tl = ( static_cast< float >( k1 ) + f1 ) * w.dt;
 					const v3 pl    = mk( e1.o.x + e1.v.x * tl, e1.o.y + e1.v.y * tl, e1.o.z );
 					float t5       = 0.f;
@@ -1597,10 +1639,17 @@ namespace n_es
 						break;
 					const float g1 = gap( f, e1.o, hd );
 					const es_guide_t gd = es_guide( g1 - e.hs, g1, -e.hs, closing( f, e1.v ), vxy, k1, w.k_acc * w.max_speed * k_duck_crop, in.turn, in.reach, true, true, w.dt );
-					if ( g1 > 0.f && gd.act != 'F' )
-						return own( 'U', up, false );
+					if ( g1 > 0.f && gd.act != 'F' ) {
+						lift = up;
+						can_lift = true;
+						break;
+					}
 				}
 			}
+			if ( !in.eb_guide && find_pin( w, f, h, s, [ & ] { w.reset( ); }, e.u, mv, in.advanced && diagonal ? 2 : 0, in.advanced ) )
+				return own( 'C', mv, true );
+			if ( can_lift )
+				return own( 'U', lift, false );
 			/* an eb end we cannot continue stays yours */
 			if ( !sent0 && !own0 ) {
 				why = 'n';
@@ -1748,9 +1797,39 @@ namespace n_es
 		mv_t mv = guide_mv( e.act, e.v, auth, s.duck );
 		if ( w.sims_left( ) <= 0 )
 			return let_go( 's' );
-		/* your keys first while they keep the plan, else the guide takes this tick back */
+		// Once lined up, alternate outward and inward presses while there
+		// is still time to settle. Leave the arrival and crossing untouched.
+		const float travel = along( f, s.v );
+		if ( in.autostrafe && e.k >= 3 && e.g > 0.f && fabsf( travel ) > 30.f ) {
+			const float cap = std::min( w.max_speed, k_wish_max * ( s.duck ? k_duck_crop : 1.f ) );
+			// A reversal changes closing by twice the swing. Aim for 30 u/s
+			// of change, leaving some braking room when acceleration is lower.
+			const float swing = std::min( 15.f, 0.46f * w.k_acc * cap );
+			const float back = ( e.g - e.hs ) / w.dt;
+			if ( back <= swing + 1.f && fabsf( e.cl ) <= swing + 1.f ) {
+				const bool outward = back <= 0.5f && e.k >= 4;
+				for ( int i = 0; i < ( outward ? 2 : 1 ); ++i ) {
+					if ( w.sims_left( ) <= 2 )
+						break;
+					const float target = outward ? -swing / ( i + 1 ) : back;
+					mv_t fast;
+					if ( !strafe_to( w, f, s, target, fast ) )
+						continue;
+					w.reset( );
+					const st_t q = w.sim( fast );
+					const float actual = closing( f, q.v );
+					const bool returning = !outward && actual > 0.f && actual <= target && e.k >= 4;
+					if ( q.duck == s.duck && along( f, q.v ) * ( travel < 0.f ? -1.f : 1.f ) > fabsf( travel ) &&
+					     ( returning || fabsf( actual - target ) < 0.1f ) && plan_end( q, false ) )
+						return own( 'S', fast, false );
+				}
+			}
+		}
+		// Outside a verified strafe, keep manual input whenever it still reaches.
 		if ( keys_keep( ) )
 			return own( 'W', keys_mv, false );
+		if ( w.sims_left( ) <= 0 )
+			return let_go( 's' );
 		w.reset( );
 		if ( ok_end( w.sim( mv ) ) )
 			return own( e.act, mv, false );
