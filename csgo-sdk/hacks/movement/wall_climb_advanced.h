@@ -173,6 +173,24 @@ namespace n_wall_climb::advanced
 		if ( best.landed )
 			return best;
 
+		// Displacement catches in the replay often moved the hull just
+		// one or four float steps inward, even while rising. Aim relative
+		// to the free trajectory so a change of triangle doesn't shift the
+		// entire search by the trace epsilon. Try these before previews.
+		const auto fine = [ & ]( float a, float b ) {
+			if ( !in.displacement || s.gap > .06f )
+				return;
+			for ( float steps : { a, b } ) {
+				for ( bool duck : { !in.duck, in.duck } )
+					test( { press( s, s.gap - steps * in.ulp, duck, in ), duck }, nullptr, true );
+				if ( done || best.landed )
+					return;
+			}
+		};
+		fine( 1.f, 4.f );
+		if ( done || best.landed )
+			return best;
+
 		// Try a few two-tick catches before spending the budget on fine
 		// presses. Re-run the first move for each independent second step.
 		const auto setup = [ & ]( const move_t& a, const move_t* second = nullptr ) {
@@ -212,15 +230,25 @@ namespace n_wall_climb::advanced
 			if ( best.setup )
 				return best;
 		}
-		if ( !done && best.valid && s.vz <= 35.f ) {
+		if ( !done && best.valid && ( s.vz <= 35.f || in.displacement ) ) {
 			const move_t first = best.move;
 			setup( first );
 		}
+		// Leave room for a preview even with just twelve probes available.
+		if ( !done && !best.setup )
+			fine( 2.f, 8.f );
 		for ( float gap : { 0.f, in.ulp, -in.ulp, 0.03125f } )
 			for ( int pass : { 0, 1 } )
 				aim( pass, gap );
 		if ( best.landed || best.setup )
 			return best;
+		if ( !done && best.valid && in.displacement ) {
+			// A crouch one tick earlier changes which part of the wall the
+			// hull reaches. Only commit the flip on a verified second step.
+			setup( { 0.f, !in.duck } );
+			if ( best.setup )
+				return best;
+		}
 		if ( !done && best.valid && s.vz <= 35.f ) {
 			setup( { press( s, in.ulp, in.duck, in ), in.duck } );
 			if ( !done && !best.setup )

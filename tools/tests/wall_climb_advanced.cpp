@@ -11,6 +11,7 @@ using namespace n_wall_climb::advanced;
 struct wall_t {
 	float dt, slope, width;
 	bool duck_only;
+	bool uneven;
 	state_t step( state_t q, move_t m ) const
 	{
 		const float lift = m.duck == q.duck ? 0.f : ( m.duck ? 9.f : -9.f );
@@ -22,6 +23,14 @@ struct wall_t {
 		q.closing += sign * std::clamp( std::min( 30.f, wish ) - q.closing * sign, 0.f, wish * 12.f * dt );
 		const float dz = ( q.vz - 400.f * dt ) * dt;
 		q.gap += slope * ( dz + lift ) - q.closing * dt;
+		if ( uneven ) {
+			// A shallow ridge every 16 units. The change in wall depth
+			// depends on speed and can span several float steps per tick.
+			const auto depth = []( float x ) { return .00006103515625f * std::fabs( std::remainder( x, 16.f ) ); };
+			const float x = q.x + q.along * dt;
+			q.gap += depth( q.x ) - depth( x );
+			q.x = x;
+		}
 		if ( q.gap < 0 ) {
 			q.gap     = 0;
 			q.closing = 0;
@@ -37,13 +46,13 @@ struct wall_t {
 	}
 };
 
-bool sweep( int budget )
+bool sweep( int budget, bool displacement )
 {
 	int total = 0, landed = 0, drift = 0, peak = 0, planned = 0;
 	for ( int rate : { 64, 128 } )
 		for ( float slope : { 0.f, .001f, -.001f } )
-			for ( float along : { 0.f, 250.f, -250.f, 400.f, -400.f } )
-				for ( float closing : { 0.f, 40.f, 250.f } )
+			for ( float along : { 0.f, 250.f, -250.f, 270.f, -270.f, 400.f, -400.f } )
+				for ( float closing : { 0.f, 40.f, 250.f, 270.f } )
 					for ( float width : { .0001f, .001f, .01f } )
 						for ( bool duck_only : { false, true } )
 							for ( float start : { .01f, .03125f, 1.f, 4.f } ) {
@@ -51,9 +60,9 @@ bool sweep( int budget )
 									continue;
 								++total;
 								float dt = 1.f / rate;
-								wall_t wall{ dt, slope, width, duck_only };
+								wall_t wall{ dt, slope, width, duck_only, displacement };
 								input_t in = {
-									{ start, closing, along, 0, 290, false, false, true }, dt, 12 * dt, .000061035f, -10, false, false, false
+									{ start, closing, along, 0, 290, false, false, true }, dt, 12 * dt, .000061035f, -10, false, displacement, false
 								};
 								for ( int tick = 0; tick < rate && in.start.z >= 0; ++tick ) {
 									if ( !near_face( in.start.gap, in.start.closing, dt, true ) ) {
@@ -93,7 +102,7 @@ bool sweep( int budget )
 									}
 								}
 							}
-	std::printf( "budget %d, landed %d/%d, lateral changes %d, planned %d, peak %d\n", budget, landed, total, drift, planned, peak );
+	std::printf( "disp %d, budget %d, landed %d/%d, lateral changes %d, planned %d, peak %d\n", displacement, budget, landed, total, drift, planned, peak );
 	return landed == total && !drift && planned > 0 && peak <= budget;
 }
 
@@ -272,6 +281,49 @@ bool scan_guards( )
 	return lane.needs_probe( { 1, 0, 92.1f }, 0, []( float ) { return 90.f; } );
 }
 
+bool displacement_replay( )
+{
+	using namespace n_wall_climb::scan;
+	using namespace n_wall_climb::database;
+	// Top Mid: the ray plane placed a standing seed inside the wall.
+	const float seed = -952.031982f + 16.f + .002f;
+	const auto clear = [ & ]( float d ) { return seed + d >= -935.999146f; };
+	const float offset = clear_offset( clear );
+	if ( !clear( offset ) || clear( offset - .00006103515625f ) ||
+	     clear_offset( []( float ) { return true; } ) != 0.f || clear_offset( []( float ) { return false; } ) >= 0.f )
+		return false;
+
+	// Ticket Sales command 24104 rose .862 units in addition to the
+	// crouch lift. The old descent-only guard threw this contact away.
+	point_t ticket{ { -1456.00195f, -2041.99084f, -172.859299f }, { -1456.00146f, -2042.07495f, -162.997101f },
+	                { -1.f, 0.f, 0.f }, { 1.81493092f, true }, 1439.9707f, source_t::live };
+	const float rise = ( 61.430969f - 6.25f ) / 64.f;
+	if ( !valid_contact( ticket, true, rise ) || valid_contact( ticket, false, rise ) ||
+	     valid_contact( ticket, true ) || valid_contact( ticket, true, rise + .5f ) )
+		return false;
+
+	// Model only the measured one/four-ULP catch windows (25072, 24104).
+	// Vary the speed along the wall independently of the inward press.
+	for ( float along : { -270.f, -250.f, 5.381538f, 250.f, 270.f } )
+		for ( float steps : { 1.f, 4.f } ) {
+			const float dt = 1.f / 64, grid = .0001220703125f;
+			input_t in{ { .03125f, 0, along, -172.859299f, 61.430969f, false, false, true },
+			            dt, 3.f * dt, grid, -200.f, false, true, false };
+			const auto r = search( in, [ & ]( move_t m, state_t& q ) {
+				q = in.start;
+				q.duck = m.duck;
+				const float travel = m.into * in.accel * dt * ( m.duck ? .34f : 1.f );
+				q.gap -= travel;
+				q.ground = m.duck && std::round( travel / grid ) == steps;
+				return true;
+			}, []( move_t, state_t& ) { return false; } );
+			if ( !r.landed || !r.move.duck || r.probes > 10 || r.end.along != along )
+				return false;
+		}
+	std::printf( "displacement offsets, rising catch and narrow windows: ok\n" );
+	return true;
+}
+
 bool learning( const std::filesystem::path& dir )
 {
 	using namespace n_wall_climb::database;
@@ -406,6 +458,7 @@ int main( )
 	bool ok = guards( );
 	ok &= regions( );
 	ok &= scan_guards( );
+	ok &= displacement_replay( );
 	ok &= scan_cost( true );
 	ok &= scan_cost( false );
 	const auto dir =
@@ -416,7 +469,9 @@ int main( )
 	ok &= moving_contacts( dir );
 	std::filesystem::remove_all( dir );
 	std::printf( "guards, wall projection, scan regions and database: %s\n", ok ? "ok" : "failed" );
-	ok &= sweep( 12 );
-	ok &= sweep( 64 );
+	for ( bool displacement : { false, true } ) {
+		ok &= sweep( 12, displacement );
+		ok &= sweep( 64, displacement );
+	}
 	return ok ? 0 : 1;
 }

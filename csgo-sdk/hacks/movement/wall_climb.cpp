@@ -258,9 +258,10 @@ namespace
 		s_dirty |= s_region.added != before;
 		const auto& s = s_region.stats;
 		if ( !s_region.busy || s.chunks % 64 == 1 )
-			botox_dbg_log( "WC SCAN %s cmd=%d chunks=%d cells=%d/%d faces=%d reject=%d lips=%d floors=%d trials=%d blocked=%d earlyGround=%d miss=%d outside=%d jumpFail=%d duplicates=%d moving=%d added=%d",
+			botox_dbg_log( "WC SCAN %s cmd=%d chunks=%d cells=%d/%d faces=%d reject=%d lips=%d floors=%d trials=%d blocked=%d earlyGround=%d miss=%d outside=%d jumpFail=%d duplicates=%d moving=%d added=%d recovered=%d risingTrials=%d fastTrials=%d",
 				s_region.busy ? "progress" : "done", cmd.m_command_number, s.chunks, s_region.cursor, s_region.total( ), s.faces, s.rejected, s.lips, s.floors,
-				s.attempts, s.blocked, s.early, s.missed, s.outside, s.jump_failed, s.duplicate, s.moving, s_region.added );
+				s.attempts, s.blocked, s.early, s.missed, s.outside, s.jump_failed, s.duplicate, s.moving, s_region.added,
+				s.recovered, s.rising, s.fast );
 		if ( !s_region.busy ) {
 			const auto known = std::count_if( s_spots.entries( ).begin( ), s_spots.entries( ).end( ), []( const auto& p ) {
 				return p.usable( ) && s_region.contains( p.marker( ) );
@@ -680,6 +681,26 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 			const c_vector dir( std::cosf( a ), std::sinf( a ), 0.f );
 			probe( dir, mins, maxs );
 			probe( dir, { mins.m_x, mins.m_y, 0.1f }, { maxs.m_x, maxs.m_y, 4.f } );
+		}
+		// Inside the trace epsilon a displacement hit can be clamped to
+		// the ray start. Rebuilding the plane from that endpoint makes a
+		// stationary player read 1/32 away no matter how close they are.
+		if ( best < FLT_MAX && wall_tr.m_fraction == 0.f && wall_tr.m_disp_flags ) {
+			const c_vector n = wall_tr.m_plane.m_normal;
+			const c_vector axis = c_vector( n.m_x, n.m_y, 0.f ).normalized( );
+			trace_t hit{};
+			ray_t ray( origin + axis * .25f, origin - axis * .125f, mins, maxs );
+			g_interfaces.m_engine_trace->trace_ray( ray, mask_playersolid, &filter, &hit );
+			if ( hit.m_disp_flags && !hit.m_start_solid && !hit.m_all_solid && hit.m_fraction > 0.f && hit.m_fraction < 1.f &&
+			     hit.m_plane.m_normal.dot_product( n ) > .9999f ) {
+				const auto& measured = hit.m_plane.m_normal;
+				const float d = n_tb::hull_plane_dist( hit, mins, maxs );
+				const double gap = face_gap_d( origin, measured, d, start_ducking );
+				if ( gap >= -.001 && gap <= k_contact ) {
+					wall_tr = hit;
+					wall_tr.m_plane.m_distance = d;
+				}
+			}
 		}
 		// At the top of a short wall the next hull can already be above
 		// the face. Only allow the saved move if it still lands right now.

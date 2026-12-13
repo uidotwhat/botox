@@ -7,12 +7,35 @@ namespace n_wall_climb::scan
 {
 	using database::pos_t;
 
-	inline bool valid_contact( const database::point_t& point, bool crouch_transition )
+	inline bool valid_contact( const database::point_t& point, bool crouch_transition, float rise = 0.f )
 	{
-		// In air, crouching raises the feet by nine units. Account for
-		// that change when requiring real descent into the contact.
+		// A rising catch is possible near the apex. Require the measured
+		// rise after subtracting the airborne crouch offset, never just
+		// a grounded spawn or an unchanged position.
 		const float drop = point.start.z + ( crouch_transition ? 9.f : 0.f ) - point.land.z;
-		return point.valid( ) && drop > .1f && drop < 10.f;
+		return point.valid( ) && ( rise > 0.f ? drop < -.1f && std::fabs( drop + rise ) <= .125f : drop > .1f && drop < 10.f );
+	}
+
+	// The ray can see a recessed triangle with another face touching the
+	// player's shoulders. Stay local to the same wall and find the nearest
+	// clear hull, rather than starting inside or jumping across an obstacle.
+	template < class Clear >
+	float clear_offset( Clear clear )
+	{
+		if ( clear( 0.f ) )
+			return 0.f;
+		float lo = 0.f, hi = .0625f;
+		while ( !clear( hi ) ) {
+			lo = hi;
+			hi *= 4.f;
+			if ( hi > 1.f )
+				return -1.f;
+		}
+		for ( int i = 0; i < 13; ++i ) {
+			const float mid = ( lo + hi ) * .5f;
+			( clear( mid ) ? hi : lo ) = mid;
+		}
+		return hi;
 	}
 
 	// Each stance and horizontal offset has its own vertical sweep. Never
@@ -48,6 +71,7 @@ namespace n_wall_climb::scan
 	struct stats_t {
 		int faces = 0, rejected = 0, lips = 0, floors = 0, attempts = 0, blocked = 0, early = 0;
 		int missed = 0, outside = 0, jump_failed = 0, duplicate = 0, moving = 0, chunks = 0;
+		int recovered = 0, rising = 0, fast = 0;
 	};
 
 	struct region_t {
