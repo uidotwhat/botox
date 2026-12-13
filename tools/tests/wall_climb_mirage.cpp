@@ -16,6 +16,25 @@ int main( int argc, char** argv )
 	std::cin.tie( nullptr );
 	namespace scan = n_wall_climb::scan;
 	const std::string_view mode = argc > 1 ? argv[ 1 ] : "";
+	if ( mode == "--grid" ) {
+		scan::region_t region;
+		scan::pos_t first{}, second{}, normal{};
+		if ( !( std::cin >> first.x >> first.y >> first.z >> second.x >> second.y >> second.z >> normal.x >> normal.y >> normal.z ) )
+			return 2;
+		region.select( first, normal );
+		region.select( second, normal );
+		if ( !region.begin( ) )
+			return 2;
+		while ( region.busy ) {
+			const int row = region.cursor % region.rows;
+			const auto cell = region.next( );
+			if ( row % 2 == 0 ) {
+				const auto target = region.anchored( cell );
+				std::cout << target.x << ' ' << target.y << ' ' << target.z << '\n';
+			}
+		}
+		return 0;
+	}
 	if ( mode == "--samples" ) {
 		for ( int disp : { 0, 1 } )
 			for ( int phase = 0; phase < 4; ++phase )
@@ -72,6 +91,11 @@ int main( int argc, char** argv )
 		input_t in{ start, 1.f / 64, air * friction / 64, grid, -std::numeric_limits<float>::max( ), start.duck, bool( disp ), start.ground };
 		in.slope = std::min( std::fabs( nx ), std::fabs( ny ) ) / length;
 		in.relaunch = start.ground;
+		if ( mode == "--oblique" ) {
+			in.free_move = in.steer = true;
+			in.user_into = 420.f;
+			in.user_along = 160.f;
+		}
 		if ( mode == "--steer" || mode == "--align-steer" ) {
 			in.free_move = true;
 			in.user_into = 450.f;
@@ -129,8 +153,9 @@ int main( int argc, char** argv )
 			chain = result.setup;
 		}
 		const auto fwd = [ & ]( move_t m ) { return m.keys ? in.user_into : m.into; };
+		const auto side = [ & ]( move_t m ) { return m.keys ? in.user_along : m.side; };
 		std::cout << ( need ? "probe" : result.landed || result.setup ? "verify" : !result.valid ? "miss" : start.ground ? "launch" : "advance" )
 		          << ' ' << fwd( first ) << ' ' << first.duck << ' ' << chain << ' ' << fwd( second ) << ' ' << second.duck
-		          << ' ' << first.side << ' ' << second.side << '\n';
+		          << ' ' << side( first ) << ' ' << side( second ) << '\n';
 	}
 }

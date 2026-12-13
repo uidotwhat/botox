@@ -154,7 +154,7 @@ def stopped_rises(lab, site, direction, relief):
     score(lab, verified, counts, origin)
 
 
-def score(lab, verified, counts, origin):
+def score(lab, verified, counts, origin, markers=False):
     examples = []
     rays = []
     for case, land, _ in verified:
@@ -164,11 +164,25 @@ def score(lab, verified, counts, origin):
                          bool(land.flags & FL_DUCKING)))
     if rays:
         hits = lab.trace(rays)
+        if markers:
+            faces = []
+            for case, land, _ in verified:
+                nx, ny = case.plane[:2]
+                length = math.hypot(nx, ny)
+                axis = (nx / length, ny / length)
+                face = shift(land.o, axis, -16 * (abs(axis[0]) + abs(axis[1])), 6)
+                faces.append((shift(face, axis, 7), shift(face, axis, -7), 2))
+            walls = lab.trace(faces)
         for i, (case, land, head) in enumerate(verified):
             if any(solid or (frac < 1 and normal[2] >= .7 and -3.5 <= end[2] - land.o[2] <= 2)
                    for frac, end, normal, solid in hits[2*i:2*i+2]):
                 counts["floor_or_blocked"] += 1
                 continue
+            if markers:
+                frac, _, normal, solid = walls[i]
+                if solid or not 0 < frac < 1 or dot(normal, case.plane[:3]) < .95:
+                    counts["cap_or_wrong_face"] += 1
+                    continue
             counts["jump"] += 1
             if head:
                 counts["after_stopped_rise"] += 1
@@ -176,6 +190,7 @@ def score(lab, verified, counts, origin):
             examples.append(land.o)
     examples.sort(key=lambda p: math.dist(p, origin))
     print(dict(counts), "nearest landings", examples[:3], flush=True)
+    return set(examples)
 
 
 def drive(driver, mode, lines):
@@ -239,7 +254,7 @@ def finder(lab, inputs, driver, origin, relief):
     for c, wish in zip(active, drive(driver, "--finder", lines), strict=True):
         buttons = c.duck * IN_DUCK
         cmds = [*c.job.cmds, Cmd(0 if c.stop else float(wish), 0, buttons, c.yaw), Cmd(relief, 0, buttons | IN_JUMP, c.yaw)]
-        jobs.append(Job("", c.job.origin, c.job.velocity, cmds, ticks=3, duck=c.job.duck))
+        jobs.append(replace(c.job, cmds=cmds, ticks=3))
     lines, landed = [], []
     if jobs:
         for c, (s, land, launch) in zip(active, play(lab, jobs), strict=True):
@@ -255,7 +270,7 @@ def finder(lab, inputs, driver, origin, relief):
             counts["failed_launch"] += 1
             continue
         verified.append((c, land, s.vz == -6.25))
-    score(lab, verified, counts, origin)
+    return score(lab, verified, counts, origin, markers=True)
 
 
 # Live planes and seam heights from the three December reports.
@@ -348,7 +363,7 @@ def ticket(count=500):
         yield Case(job, (-1, 0, 0, 1439.99866, 12, 1), 0, 0)
 
 
-def report(lab, inputs, budget, driver, origin, relief, steer=False, target=None, steps=1):
+def report(lab, inputs, budget, driver, origin, relief, steer=False, target=None, steps=1, oblique=False):
     counts = Counter(seeds=len(inputs))
     active = []
     for case, states in zip(inputs, play(lab, [c.job for c in inputs]), strict=True):
@@ -364,6 +379,8 @@ def report(lab, inputs, budget, driver, origin, relief, steer=False, target=None
     counts["airborne"] = len(active)
     verified = []
     mode = "--align-steer" if target and steer else "--align" if target else "--steer" if steer else ""
+    if oblique:
+        mode = "--oblique"
     while active:
         lines = []
         for c in active:
@@ -429,6 +446,101 @@ def report(lab, inputs, budget, driver, origin, relief, steer=False, target=None
     score(lab, verified, counts, origin)
 
 
+# Collision planes from the two Free Mode reports. Site 1 uses the
+# recorded wall catch, about 25 units along the face from the headbounce.
+FACES = [
+    ((-493.11, -541.42, -205.36), (-.020824166, -.999783158, 0., 535.213806, 12, 0), -175., 246),
+    ((-911.254028, -269.596161, -56.8146362), (.999950051, -.00999950059, 0., -924.673889, 12, 1), -56.8146362, 110),
+]
+
+
+def approaches(site, narrow=False, count=500):
+    import random
+    rng = random.Random(2112)
+    point, plane, height, speed = FACES[site]
+    nx, ny, _, offset, *_ = plane
+    tangent = (-ny, nx)
+    yaw = math.degrees(math.atan2(-ny, -nx))
+    dz, span = (.012, .02) if narrow else (.85, 16.)
+    for i in range(count):
+        along = (speed + i % 31 - 10) * (-1 if i % 2 else 1)
+        vz = rng.uniform(-420, -275)
+        z = height + rng.uniform(-dz, dz)
+        p = shift(point, tangent, rng.uniform(-span, span) - 2*along/64, z - point[2] - 2*vz/64)
+        gap = rng.uniform(.0308, .032)
+        seed = shift(p, (nx, ny), offset + 16*(abs(nx)+abs(ny)) + gap - dot(p, (nx, ny)))
+        v = (along * tangent[0], along * tangent[1], vz + 12.5)
+        yield Case(Job("", seed, v, [Cmd(yaw=yaw)], duck_speed=8), plane, yaw, along)
+
+
+def head_jumps(lab):
+    # Pixel Finder uses a 54-unit hull with its head .02 below the edge,
+    # 10 units/s inward and 200 units/s up after the first half of gravity.
+    samples = [(y, z-54.02) for y in [-244.18, *range(-302, -171, 2)] for z in range(-113, 25)]
+    walls = lab.trace([((-902, y, z), (-920, y, z), True) for y, z in samples])
+    starts, rays = [], []
+    for (y, z), (frac, end, normal, solid) in zip(samples, walls, strict=True):
+        if solid or frac >= 1 or normal[0] < .95:
+            continue
+        for gap in (.001, .00928):
+            a = (end[0] - .03125 / normal[0] + gap, y, z)
+            for vx in (-10, 0):
+                starts.append(a)
+                rays.append((a, (a[0] + vx/64, y, z + 200/64), True))
+    points = dict.fromkeys(a for a, (f, _, n, solid) in zip(starts, lab.trace(rays), strict=True)
+                           if not solid and f < 1 and n[2] < -.1)
+    for immediate in (True, False):
+        jobs = []
+        for a in points:
+            for hold in (0, IN_DUCK):
+                for fwd in (0, -1, 10):
+                    buttons = hold | (IN_JUMP if immediate else 0)
+                    cmds = [Cmd(10, 0, IN_DUCK, 180), Cmd(fwd, 0, buttons, 180), Cmd(-8, 0, hold | IN_JUMP, 180)]
+                    jobs.append(Job("", a, (-10, 0, 206.25), cmds, ticks=3, duck=True, duck_speed=8))
+        counts = Counter(trials=len(jobs))
+        for job, (h, s, j) in zip(jobs, play(lab, jobs), strict=True):
+            if h.stuck or h.on_ground or h.movetype != 2 or abs(h.vz + 6.25) > .02:
+                continue
+            counts["stops"] += 1
+            counts["at_reported_y"] += int(job.origin[1] == -244.18)
+            counts["ground"] += int(s.on_ground)
+            counts["immediate_jump"] += int(s.vz > 100 and not s.on_ground and s.o[2] > h.o[2])
+            counts["after_ground"] += int(s.on_ground and not j.on_ground and j.vz > 100 and j.o[2] > s.o[2])
+        print("immediate" if immediate else "delayed", dict(counts), flush=True)
+
+
+def repeat_grid(lab, driver, relief):
+    # Replay the additional standing probes for the reported Mid rectangle.
+    # This isolates sampling and server movement from client scheduling.
+    origin, plane, _, _ = FACES[0]
+    nx, ny, nz, offset, *_ = plane
+    tangent = (-ny, nx)
+    yaw = math.degrees(math.atan2(-ny, -nx))
+    corners = [-634.884705, -522.106079, -260.320892, -382.260101, -527.367920, -166.886078]
+    line = " ".join(map(str, [*corners, nx, ny, nz]))
+    previous = None
+    for _ in range(2):
+        inputs = []
+        for row in drive(driver, "--grid", [line]):
+            target = tuple(map(float, row.split()))
+            for speed in (250, -250):
+                seed = shift(target, tangent, 2 * speed / 64, .35 + 2 * 148 / 64)
+                gap = dot(seed, (nx, ny)) - offset - 16 * (abs(nx) + abs(ny))
+                seed = shift(seed, (nx, ny), .002 - gap)
+                vel = (-speed * tangent[0], -speed * tangent[1], 12.5 - 148)
+                job = Job("", seed, vel, [Cmd(yaw=yaw)], duck_speed=8)
+                inputs.append(Case(job, plane, yaw, speed, target=target[2]))
+        points = finder(lab, inputs, driver, origin, relief)
+        print("unique landing coordinates", len(points), flush=True)
+        if not points:
+            raise RuntimeError("No landings in the Mid replay")
+        if previous is not None:
+            print("new on repeat", len(points - previous), "missing on repeat", len(previous - points), flush=True)
+            if points != previous:
+                raise RuntimeError("The same grid produced different server landings")
+        previous = points
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--dense", action="store_true")
@@ -438,6 +550,9 @@ def main():
     mode.add_argument("--free", action="store_true")
     mode.add_argument("--passes", action="store_true")
     mode.add_argument("--ticket", action="store_true")
+    mode.add_argument("--angled", action="store_true")
+    mode.add_argument("--head-jump", action="store_true")
+    mode.add_argument("--repeat-grid", action="store_true")
     mode.add_argument("--ground-profile", action="store_true")
     mode.add_argument("--runup", type=int, choices=[0, 1, 2])
     parser.add_argument("--count", type=int, default=500, help="starts per site for --runup")
@@ -464,6 +579,18 @@ def main():
         lab.cvar(f"host_timescale {lab.timescale:g}")
         lab.cvar("sv_airaccelerate 12")
         lab.cvar("sv_gravity 800")
+        if args.repeat_grid:
+            repeat_grid(lab, args.driver, relief)
+            return
+        if args.head_jump:
+            head_jumps(lab)
+            return
+        if args.angled:
+            for site, narrow in ((0, False), (1, False), (1, True)):
+                point = FACES[site][0]
+                print(point, "narrow" if narrow else "wide", flush=True)
+                report(lab, list(approaches(site, narrow)), args.budget, args.driver, point, relief, oblique=True)
+            return
         if args.runup is not None:
             i = args.runup
             if args.count < 2:

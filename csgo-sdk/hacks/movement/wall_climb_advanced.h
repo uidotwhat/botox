@@ -114,6 +114,12 @@ namespace n_wall_climb::advanced
 		const auto& s = in.start;
 		const float margin = in.displacement ? in.ulp : std::max( 0.002f, 4.f * in.ulp );
 		const bool catching = !in.jump && s.vz <= 150.f;
+		// In Free Mode a slightly diagonal press used to test the two
+		// raw stances and quit. Preserve that input on a miss, but still
+		// check for a real landing when the wish points into the face.
+		const bool manual = manual_steer( in );
+		const bool inward_pass = manual && in.user_into > 1.f && std::fabs( in.user_along ) <= .5f * in.user_into &&
+		                         std::fabs( s.along ) >= 65.f && ( catching || ( in.jump && in.relaunch ) );
 		const bool align = in.align && !in.jump && !side_request( in ) && std::fabs( s.along ) <= 18.f;
 		const float desired = align ? std::clamp( in.target_side / in.dt, -16.f, 16.f ) : 0.f;
 		const int limit = catching ? 64 : ( in.jump ? 24 : 10 );
@@ -156,7 +162,7 @@ namespace n_wall_climb::advanced
 					return;
 			} else {
 				const bool launch_stance = in.jump && in.relaunch && m.duck == s.duck;
-				if ( catch_only || best.landed || best.setup || ( m.duck != in.duck && !launch_stance ) ||
+				if ( catch_only || ( inward_pass && !in.jump && !m.keys ) || best.landed || best.setup || ( m.duck != in.duck && !launch_stance ) ||
 				     q.gap < -in.ulp || ( in.jump && q.vz < in.min_launch ) )
 					return;
 				const float loss = std::max( 0.f, std::fabs( s.along ) - std::fabs( q.along ) );
@@ -181,11 +187,12 @@ namespace n_wall_climb::advanced
 			best.setup = false;
 		};
 
-		if ( manual_steer( in ) ) {
+		if ( manual && !( inward_pass && in.jump ) ) {
 			test( { 0.f, in.duck, true }, nullptr, recheck_only );
 			if ( catching && !best.landed )
 				test( { 0.f, !in.duck, true }, nullptr, true );
-			return best;
+			if ( !inward_pass || best.landed || recheck_only )
+				return best;
 		}
 		if ( in.jump && in.relaunch ) {
 			// A tiny release can still pin the standing hull on a displacement
@@ -225,7 +232,8 @@ namespace n_wall_climb::advanced
 			if ( best.landed )
 				return best;
 		}
-		test( { 0.f, in.duck, true } );
+		if ( !inward_pass || in.jump )
+			test( { 0.f, in.duck, true } );
 		state_t coast[ 2 ]{ };
 		test( { 0.f, in.duck }, &coast[ 0 ] );
 		if ( catching )
@@ -264,11 +272,19 @@ namespace n_wall_climb::advanced
 		}
 		if ( best.landed )
 			return best;
+		// At a brush/displacement junction the nearest representable
+		// position can pin the hull. Also try a small positive clearance.
+		if ( catching && in.displacement && in.slope > .001f && s.gap <= .08f ) {
+			aim( 0, .002f );
+			aim( 1, .002f );
+			if ( best.landed )
+				return best;
+		}
 
 		// An angled brush rounds X and Y independently. Sample adjacent
 		// positions along the face while keeping the same inward speed.
 		// Only commit the small speed change on a measured landing.
-		if ( catching && !in.displacement && in.slope > .001f && std::fabs( s.along ) >= 200.f && s.gap <= .08f ) {
+		if ( catching && in.slope > .001f && std::fabs( s.along ) >= 65.f && s.gap <= .08f ) {
 			const float dv = std::min( .4f, in.ulp / ( in.slope * in.dt ) );
 			for ( float fraction : { .375f, .75f, .125f, .625f, .875f, .25f, .5f } ) {
 				const float side = -std::copysign( dv * fraction / in.accel, s.along );
@@ -279,6 +295,9 @@ namespace n_wall_climb::advanced
 				}
 			}
 		}
+
+		if ( inward_pass )
+			return best;
 
 		// Displacement catches in the replay often moved the hull just
 		// one or four float steps inward, even while rising. Aim relative

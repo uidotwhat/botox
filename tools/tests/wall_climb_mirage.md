@@ -63,6 +63,24 @@ The final Ticket ground run with forward held and a 10-probe budget completed **
 
 The dense finder sweep verified 13 jumps each at A- and B. Free Mode preserved all 108 key pairs retested at these two sites, with 72 sideways and 54 outward responses including diagonals.
 
+## Mid and headbounce checks
+
+```powershell
+python -B -u tools/tests/wall_climb_mirage.py --head-jump
+python -B -u tools/tests/wall_climb_mirage.py --angled
+python -B -u tools/tests/wall_climb_mirage.py --repeat-grid
+```
+
+The headbounce test starts crouched with the top of the player hull .02 units below a candidate edge. It checks for a downward-facing collision during a rise and runs both jump timings on the game server. Each timing produced 2,322 stopped rises from 2,334 trials, including 36 at Y −244.18. Neither pressing jump immediately nor waiting one tick produced ground contact or a new jump. The same contacts were reused across timings. The Gecko footage around 0:29–0:33 shows the route, but the camera alone cannot establish the ground flag.
+
+The saved running catch was at (−911.254028, −269.596161, −56.814636), roughly 25 units along the wall from the reported Y. Replaying a 250-unit/s approach, a landing and a jump succeeded there. The catch is sensitive to the path. With diagonal input and 12 probes, a sweep varying lateral position by ±16 and height by ±.85 completed 1/500. Restricting the two offsets to ±.02 and ±.012 respectively completed 463/500. The latter is a precision test around a known foothold.
+
+At (−493.11, −541.42, −205.36), diagonal Free Mode passes near Z −175 improved from 146/500 to 296/500. The replay starts airborne at 236–266 units/s along the wall, with a 420-unit inward and 160-unit sideways wish. It counts only landings and jumps retaining at least 99% of the starting speed along the wall. Neither wide test establishes first-try reliability.
+
+The extra Mid grid replays the reported rectangle with 12,288 standing approaches in each run. Both runs yielded 57 successful jumps at the same 30 distinct landing coordinates. Some bot starts differed in airborne eligibility. The comparison checks the final landing sets. It omits client frame scheduling, database deduplication and the original vertical scan.
+
+A line trace six units above each candidate rejects caps and unrelated faces for display and learning. Checking the saved Mid section rejected all nine cap entries and kept all 16 lower entries. The dense finder replay kept 13 trials at A- and four at B after excluding nine B cap contacts. The coarse sweep at C still missed the recorded precise approach. No local points were erased.
+
 ## Earlier baseline
 
 Tested with SteamCMD build 12426148, version 1.38.8.1. The server and local client Mirage files had SHA256 `1b5ba30d9757cbab1b9f49a04dac7dd59d995f27959bea28c64854ac8ad07aac`.

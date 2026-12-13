@@ -14,6 +14,14 @@ namespace n_wall_climb::scan
 		return normal_z >= .7f && dz >= -3.5f && dz <= 2.f;
 	}
 	bool broad_support( pos_t land, pos_t normal );
+	bool reject_marker( pos_t land, pos_t normal );
+
+	// A top edge can pass the outward floor probes. Require more of the
+	// same wall above a marker so an ordinary vault is not learned.
+	inline bool matching_face( pos_t n, pos_t hit, bool solid, float fraction )
+	{
+		return !solid && fraction > 0.f && fraction < 1.f && n.dot( hit ) >= .95f;
+	}
 
 	inline float stance_lift( bool from_duck, bool to_duck )
 	{
@@ -174,6 +182,16 @@ namespace n_wall_climb::scan
 		pos_t at( float u, float v ) const
 		{
 			return first + along * ( width * u ) + up * ( height * v );
+		}
+		// Supplement the original rectangle-relative probes with a fixed
+		// two-unit lattice. Redrawing a corner should not move every trial.
+		pos_t anchored( pos_t p ) const
+		{
+			const float lateral = p.dot( along );
+			const float ds = 2.f * std::round( lateral * .5f ) - lateral;
+			const float dz = 2.f * std::round( p.z * .5f ) - p.z;
+			const auto q = p + along * ds + up * dz;
+			return contains( q ) ? q : p;
 		}
 		bool contains( pos_t p ) const
 		{

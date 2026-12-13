@@ -166,7 +166,7 @@ namespace
 			if ( s_dirty )
 				return false;
 			s_spots.select( g_config.m_path, map );
-			s_spots.check_support( n_wall_climb::scan::broad_support );
+			s_spots.check_support( n_wall_climb::scan::reject_marker );
 			s_pending = s_launch = { };
 			s_region = { };
 		}
@@ -534,7 +534,7 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 	     s_launch.launched( cmd->m_command_number, ( local->get_flags( ) & fl_onground ) != 0, actual, local->get_velocity( ).m_z ) )
 		s_dirty |= s_spots.remember( s_launch.point );
 	s_launch = { };
-	if ( repeat && db_on && !scan::broad_support( actual, previous_point.normal ) ) {
+	if ( repeat && db_on && !scan::reject_marker( actual, previous_point.normal ) ) {
 		s_launch = { cmd->m_command_number, previous_point };
 		s_launch.point.land = actual;
 		s_launch.point.source = db::source_t::live;

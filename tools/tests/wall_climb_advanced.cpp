@@ -231,6 +231,23 @@ bool aligned_input( )
 
 bool free_and_head_contacts( )
 {
+	// A diagonal inward press allows a confirmed landing, never an
+	// unverified alignment command in place of manual steering.
+	for ( bool catchable : { true, false } ) {
+		input_t press_in{ { .031f, 0, -250, -171, -330, false, false, true }, 1.f / 64, 12.f / 64, .00006f, -300, false, false, false };
+		press_in.free_move = true;
+		press_in.user_into = 420.f;
+		press_in.user_along = 160.f;
+		press_in.slope = .02f;
+		const auto chosen = search( press_in, [ & ]( move_t m, state_t& q ) {
+			q = press_in.start;
+			q.duck = m.duck;
+			q.ground = catchable && !m.keys && m.into > 0;
+			return true;
+		}, []( move_t, state_t& ) { return false; } );
+		if ( !chosen.valid || chosen.landed != catchable || chosen.move.keys == catchable )
+			return false;
+	}
 	input_t in{ { .002f, 0, 250, 28, 64, false, false, true }, 1.f / 64, 3.f / 64, .00006f, 20, false, false, false };
 	in.planned = in.free_move = true;
 	in.next = { 12.f, false };
@@ -291,7 +308,8 @@ bool regions( )
 			int visits = 0;
 			while ( box.busy ) {
 				last = box.next( );
-				if ( !box.contains( last ) || ++visits > box.total( ) || std::fabs( ( last - origin ).dot( normal ) ) > .0001f )
+				if ( !box.contains( last ) || !box.contains( box.anchored( last ) ) || ++visits > box.total( ) ||
+				     std::fabs( ( last - origin ).dot( normal ) ) > .0001f )
 					return false;
 				point_t p{ last, last + pos_t{ normal.x, normal.y, 0 } * 20.f, normal, { }, origin.dot( normal ) };
 				if ( !p.valid( ) || p.marker( ).dist_sq( last ) > .00001f || p.marker( ).z != last.z )
@@ -362,6 +380,10 @@ bool scan_cost( bool empty )
 bool scan_guards( )
 {
 	using n_wall_climb::scan::floor_hit;
+	using n_wall_climb::scan::matching_face;
+	if ( !matching_face( { 1, 0, 0 }, { 1, 0, 0 }, false, .5f ) || matching_face( { 1, 0, 0 }, { 0, 0, 1 }, false, .5f ) ||
+	     matching_face( { 1, 0, 0 }, { 1, 0, 0 }, false, 1.f ) || matching_face( { 1, 0, 0 }, { 1, 0, 0 }, true, .5f ) )
+		return false;
 	if ( !floor_hit( -3.5f, .7f ) || !floor_hit( 2.f, 1.f ) || floor_hit( -4.f, 1.f ) || floor_hit( 0.f, .6f ) )
 		return false;
 	using namespace n_wall_climb::scan;

@@ -614,6 +614,21 @@ bool n_wall_climb::scan::broad_support( pos_t land, pos_t normal )
 	return false;
 }
 
+bool n_wall_climb::scan::reject_marker( pos_t land, pos_t normal )
+{
+	if ( broad_support( land, normal ) )
+		return true;
+	const auto axis = c_vector( normal.x, normal.y, 0.f ).normalized( );
+	const float radius = 16.f * ( std::fabs( axis.m_x ) + std::fabs( axis.m_y ) );
+	const auto face = c_vector( land.x, land.y, land.z + 6.f ) - axis * radius;
+	n_tb::c_trace_filter_tb_world_props filter( g_ctx.m_local );
+	trace_t tr{};
+	ray_t ray( face + axis * 7.f, face - axis * 7.f );
+	g_interfaces.m_engine_trace->trace_ray( ray, mask_playersolid, &filter, &tr );
+	const auto& n = tr.m_plane.m_normal;
+	return !matching_face( normal, { n.m_x, n.m_y, n.m_z }, tr.m_start_solid || tr.m_all_solid, tr.m_fraction );
+}
+
 // Sample the chosen face with both hulls. A thin support must actually
 // ground an airborne player and allow a fresh jump on the following tick.
 void n_wall_climb::scan::advance( const c_user_cmd& live, region_t& region, database::store_t& store )
@@ -678,6 +693,11 @@ void n_wall_climb::scan::advance( const c_user_cmd& live, region_t& region, data
 		}
 		simulated = true;
 		g_prediction.restore_entity_to_predicted_frame( frame );
+		// The same wall press must round identically as the player looks
+		// around during a multi-frame scan. Only change the private trial.
+		trial.m_view_point = ( axis * -1.f ).to_angle( );
+		trial.m_forward_move = trial.m_side_move = 0.f;
+		trial.m_buttons = 0;
 		if ( ( ( local->get_flags( ) & fl_ducking ) != 0 ) != initial_duck &&
 		     !pf_arm( &trial, seed + axis * 32.f, 0, initial_duck ) ) {
 			++stats.blocked;
@@ -688,7 +708,6 @@ void n_wall_climb::scan::advance( const c_user_cmd& live, region_t& region, data
 			trial.m_buttons = ( crouch ? in_duck : 0 ) | ( jump ? in_jump : 0 );
 			trial.m_forward_move = into;
 			trial.m_side_move = 0.f;
-			n_tb::move_fix_to_yaw( ( axis * -1.f ).to_angle( ).m_y, trial );
 			local->get_tick_base( ) = tick + step_index;
 			g_prediction.m_bounds_max_speed = bounds;
 			g_prediction.begin( local, &trial );
@@ -731,7 +750,7 @@ void n_wall_climb::scan::advance( const c_user_cmd& live, region_t& region, data
 			++stats.outside;
 			return false;
 		}
-		if ( broad_support( point.land, point.normal ) ) {
+		if ( reject_marker( point.land, point.normal ) ) {
 			++stats.floors;
 			return false;
 		}
@@ -861,15 +880,33 @@ void n_wall_climb::scan::advance( const c_user_cmd& live, region_t& region, data
 		}
 		// A failed vertical hit must not veto an airborne pass. Alternate
 		// speeds across columns and sample even narrow selections.
-		if ( ( column % 4 == 0 || column == region.columns - 1 ) && row % 2 == 0 ) {
-			airborne( column, row, displacement, [ & ]( bool duck, bool flip, float speed, float fall, bool stop = false ) {
+		if ( row % 2 == 0 ) {
+			const auto probe = [ & ]( pos_t target, bool duck, bool flip, float speed, float fall, bool stop ) {
 				s_pf_h = duck ? k_pf_hull : k_pf_stand_hull;
 				auto& face_point = duck ? p : standing;
 				const auto& n = face_point.normal;
 				const auto spacing = []( float x ) { return std::nextafter( std::fabs( x ), FLT_MAX ) - std::fabs( x ); };
 				const float grid = std::max( { 1.9073486e-6f, spacing( at.m_x ) * std::fabs( n.x ), spacing( at.m_y ) * std::fabs( n.y ) } );
-				return predict( v( cell ), duck, speed, flip, sample_gap( grid, displacement, speed, duck, flip, stop ), face_point, fall, stop );
-			} );
+				if ( predict( v( target ), duck, speed, flip, sample_gap( grid, displacement, speed, duck, flip, stop ), face_point, fall, stop ) )
+					return true;
+				if ( displacement && !stop && !duck && speed && std::min( std::fabs( n.x ), std::fabs( n.y ) ) > .001f )
+					return predict( v( target ), duck, speed, flip, .002f, face_point, fall, false );
+				return false;
+			};
+			if ( column % 4 == 0 || column == region.columns - 1 ) {
+				if ( airborne( column, row, displacement, [ & ]( bool duck, bool flip, float speed, float fall, bool stop = false ) {
+					return probe( cell, duck, flip, speed, fall, stop );
+				} ) )
+					return;
+			}
+			// Cover the three formerly skipped columns and both directions
+			// on the first scan, including a standing fall on displacement.
+			const auto target = region.anchored( cell );
+			for ( float speed : { 250.f, -250.f } )
+				if ( probe( target, false, false, speed, 148.f, false ) )
+					return;
+			if ( displacement )
+				probe( target, false, false, 0.f, 128.f, false );
 		}
 	};
 	do {
