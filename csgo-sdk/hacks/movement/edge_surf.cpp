@@ -184,6 +184,9 @@ namespace
 		float dt = 0.015625f, pin = -6.25f, k_acc = 0.f, max_speed = 250.f;
 		float duck_speed = 0.f, last_duck = 0.f, now = 0.f, duck_gap = 0.4f;
 		bool debug = false;
+		bool advanced = false;
+		int next_tick = 0, saved_tick = 0;
+		float saved_bounds = 0.f;
 		int sims   = 0;
 		es_filter_t filter;
 
@@ -202,10 +205,14 @@ namespace
 		}
 		n_es::st_t start( )
 		{
-			n_tb::tb_restore( frame );
+			reset( );
 			return read( );
 		}
-		void reset( ) { n_tb::tb_restore( frame ); }
+		void reset( )
+		{
+			n_tb::tb_restore( frame );
+			next_tick = local->get_tick_base( );
+		}
 		c_user_cmd cmd_of( const n_es::mv_t& m ) const
 		{
 			c_user_cmd c = base;
@@ -221,15 +228,30 @@ namespace
 		n_es::st_t sim( const n_es::mv_t& m )
 		{
 			c_user_cmd c = cmd_of( m );
+			if ( advanced )
+				local->get_tick_base( ) = next_tick++;
 			n_tb::pred_simulate( &c );
 			++sims;
 			return read( );
 		}
-		bool save( const int i ) { return g_prediction.snapshot_save( i ); }
+		bool save( const int i )
+		{
+			if ( !g_prediction.snapshot_save( i ) )
+				return false;
+			// Arrival search uses one snapshot. The movement bounds and next
+			// command time are external to the saved player state.
+			saved_tick = next_tick;
+			saved_bounds = n_tb::s_bounds_next;
+			return true;
+		}
 		void load( const int i )
 		{
 			n_tb::tb_restore( frame );
 			g_prediction.snapshot_load( i );
+			if ( advanced ) {
+				next_tick = saved_tick;
+				n_tb::s_bounds_next = saved_bounds;
+			}
 			n_tb::s_pred_dirty = true;
 		}
 		/* each prop / entity a sweep met, once per 10 s: names a prop= face ( sprop = the bsp static prop index, tools/wc_engine/bsp_props_box.py ) */
@@ -422,6 +444,8 @@ bool edge_surf_online( c_user_cmd* cmd, bool& pinned, bool& held )
 	if ( w.dt <= 0.f || w.k_acc <= 0.f )
 		return off( "dt" );
 	n_es::in_t in;
+	in.advanced = edge_surf_key_down( ) && !eb_guide && GET_VARIABLE( g_variables.m_edge_surf_advanced, bool );
+	w.advanced = in.advanced;
 	in.range    = std::clamp( GET_VARIABLE( g_variables.m_edge_surf_range, float ), 8.f, 512.f );
 	in.reach    = std::clamp( GET_VARIABLE( g_variables.m_edge_surf_reach, float ), 0.f, 32.f );
 	in.turn     = std::clamp( GET_VARIABLE( g_variables.m_edge_surf_delta_strafe, float ), 0.f, 15.f );

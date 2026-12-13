@@ -1509,6 +1509,7 @@ namespace n_variables
 		ADD_VARIABLE( std::string, m_texture_bug_sound_custom, "" );
 		ADD_VARIABLE( float, m_texture_bug_sound_volume, 1.f );
 		ADD_VARIABLE( bool, m_edge_surf, false );
+		ADD_VARIABLE( bool, m_edge_surf_advanced, false );
 		ADD_VARIABLE( key_bind_t, m_edge_surf_key, key_bind_t( 0, 1 ) );
 		ADD_VARIABLE( float, m_edge_surf_range, 96.f );
 		ADD_VARIABLE( float, m_edge_surf_reach, 6.f );
