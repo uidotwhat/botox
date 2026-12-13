@@ -371,6 +371,54 @@ namespace n_es
 	}
 	inline float speed_xy( const v3& v ) { return sqrtf( v.x * v.x + v.y * v.y ); }
 
+	// Keep the proven crossing's normal motion and spend spare acceleration
+	// along the edge. A faster miss, landing or outward kick never replaces it.
+	template < class W >
+	mv_t strafe_pin( W& w, const edge_t& f, const hull_t& h, const st_t& s, const mv_t& original )
+	{
+		const float travel = along( f, s.v );
+		if ( w.sims_left( ) < 2 || original.duck != s.duck || fabsf( travel ) < 1.f )
+			return original;
+		w.reset( );
+		const st_t base = w.sim( original );
+		const float speed = speed_xy( s.v );
+		if ( verdict( w, f, h, base, speed ) != k_pin )
+			return original;
+
+		const float sign = travel < 0.f ? -1.f : 1.f;
+		const float crop = s.duck ? k_duck_crop : 1.f;
+		const float cap = std::min( k_wish_max * crop, w.max_speed );
+		const float c0 = closing( f, s.v ), target = closing( f, base.v );
+		const float tolerance = 2.f * face_ulp( f, base.o );
+		float fastest = sign * along( f, base.v );
+		mv_t best = original;
+		const auto test = [ & ]( float into, float forward ) {
+			if ( w.sims_left( ) <= 0 || forward <= 0.f )
+				return;
+			const float x = -f.n.x * into - f.n.y * sign * forward;
+			const float y = -f.n.y * into + f.n.x * sign * forward;
+			const mv_t candidate{ atan2f( y, x ) * k_rad, std::min( k_wish_max, hypotf( x, y ) / crop ), s.duck };
+			w.reset( );
+			const st_t end = w.sim( candidate );
+			const float gained = sign * along( f, end.v );
+			if ( gained > fastest && verdict( w, f, h, end, speed ) == k_pin &&
+			     fabsf( gap( f, end.o, h ) - gap( f, base.o, h ) ) <= tolerance &&
+			     fabsf( closing( f, end.v ) - target ) * w.dt <= tolerance ) {
+				best = candidate;
+				fastest = gained;
+			}
+		};
+		// Adjacent rounding intervals matter on diagonal brushes.
+		for ( float offset : { 0.f, -0.5f, 0.5f, -1.f, 1.f } ) {
+			if ( w.sims_left( ) <= 0 )
+				break;
+			const float delta = target - c0 + offset * tolerance / w.dt;
+			const auto wish = n_tb::wallstrafe::aligned_wish( c0, fabsf( travel ), delta, cap, w.k_acc );
+			test( wish.into, wish.along );
+		}
+		return best;
+	}
+
 	/* the crossing tick from state s ( from( ) puts the engine there ): coast first ( a hold off the float grid needs no press ), then the closing speed
 	   between a miss ( low ) and an over ( high ) is bisected. the pin sits on that boundary: beside the face it is a sub ulp window ( the full move
 	   crosses the plane, bump 1 + bump 2 round back off it ), over the top it is the out speed that leaves after the top hit. tweaks = along speed
@@ -908,6 +956,7 @@ namespace n_es
 
 	struct in_t {
 		bool advanced = false;
+		bool autostrafe = false;
 		float range = 96.f, reach = 6.f, turn = 0.f;
 		bool takeover = false; /* edgebug's option: only a pin START we never sent ( an eb end ) or our own chain */
 		bool eb_guide = false; /* edgebug's guide: one pin then the drop ( no ride, no lift ), never holds off or brakes ( H / V ) */
@@ -1371,7 +1420,7 @@ namespace n_es
 		const auto own = [ & ]( const char act, const mv_t& mv, const bool pin ) {
 			r.own      = true;
 			r.pin      = pin;
-			r.mv       = mv;
+			r.mv       = pin && in.autostrafe ? strafe_pin( w, f, h, s, mv ) : mv;
 			r.act      = act;
 			m.own      = true;
 			m.face     = f;

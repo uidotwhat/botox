@@ -664,6 +664,7 @@ void n_menu::impl_t::tab_movement( )
 						ImGui::Label( "edge surf keybind" );
 						ImGui::Keybind( "edge surf key", &GET_VARIABLE( g_variables.m_edge_surf_key, key_bind_t ) );
 						ImGui::Checkbox( "advanced##esurfadvanced", &GET_VARIABLE( g_variables.m_edge_surf_advanced, bool ) );
+						ImGui::Checkbox( "autostrafe##esurfstrafe", &GET_VARIABLE( g_variables.m_edge_surf_autostrafe, bool ) );
 						ImGui::SliderFloat( "reach##esurfreach", &GET_VARIABLE( g_variables.m_edge_surf_reach, float ), 0.1f, 32.f, "%.1f u" );
 						ImGui::SliderFloat( "lead range##esurfrange", &GET_VARIABLE( g_variables.m_edge_surf_range, float ), 8.f, 512.f, "%.0f u" );
 						/* 0 = straight press into the wall, else air strafe toward it turning this many degrees a tick */

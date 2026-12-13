@@ -445,6 +445,7 @@ bool edge_surf_online( c_user_cmd* cmd, bool& pinned, bool& held )
 		return off( "dt" );
 	n_es::in_t in;
 	in.advanced = edge_surf_key_down( ) && !eb_guide && GET_VARIABLE( g_variables.m_edge_surf_advanced, bool );
+	in.autostrafe = !eb_guide && ( edge_surf_key_down( ) || esurf ) && GET_VARIABLE( g_variables.m_edge_surf_autostrafe, bool );
 	w.advanced = in.advanced;
 	in.range    = std::clamp( GET_VARIABLE( g_variables.m_edge_surf_range, float ), 8.f, 512.f );
 	in.reach    = std::clamp( GET_VARIABLE( g_variables.m_edge_surf_reach, float ), 0.f, 32.f );
