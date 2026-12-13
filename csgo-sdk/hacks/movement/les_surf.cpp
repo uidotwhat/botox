@@ -923,7 +923,7 @@ namespace
 				return 2;
 			if ( fl & fl_onground )
 				return ( ro.m_z >= sf.top_z - 1.5f ) ? 2 : 0;
-			if ( rv.m_z >= pin - 25.f && rv.m_z <= 35.f && ro.m_z >= sf.top_z - 2.5f &&
+			if ( rv.m_z >= pin - 1.5f && rv.m_z <= 35.f && ro.m_z >= sf.top_z - 0.60f && ro.m_z <= sf.top_z + 0.65f &&
 			     ( rv.m_x != 0.f || rv.m_y != 0.f || vxy0 == 0.f ) )
 				return 1;
 			if ( ro.m_z >= sf.top_z - 0.1f && lip_gap( sf, ro, mins, maxs ) < 0.f )
@@ -962,7 +962,8 @@ namespace
 		};
 
 		const auto finish_pin = [ & ]( const float c_pin, const c_user_cmd& base_probe, const float base_vz ) -> bool {
-			const float base_speed = runner.local->get_velocity( ).length_2d( );
+			const c_vector base_v = runner.local->get_velocity( );
+			const float base_speed = base_v.m_x * tangent.m_x + base_v.m_y * tangent.m_y;
 			out_exact_pin = true;
 			out_cmd       = base_probe;
 			out_vz        = base_vz;
@@ -972,10 +973,12 @@ namespace
 					c_user_cmd ws_probe;
 					int wv      = 0;
 					float w_rvz = 0.f;
-					if ( run_cmd( ws_yaw, ws_wish, ws_probe, wv, w_rvz ) && wv == 1 &&
-					     runner.local->get_velocity( ).length_2d( ) >= base_speed ) {
-						out_cmd = ws_probe;
-						out_vz  = w_rvz;
+					if ( run_cmd( ws_yaw, ws_wish, ws_probe, wv, w_rvz ) && wv == 1 ) {
+						const c_vector ws_v = runner.local->get_velocity( );
+						if ( ws_v.m_x * tangent.m_x + ws_v.m_y * tangent.m_y > base_speed ) {
+							out_cmd = ws_probe;
+							out_vz  = w_rvz;
+						}
 					}
 				}
 			}
@@ -1110,9 +1113,9 @@ namespace
 			const int mt      = runner.local->get_move_type( );
 			const c_vector ro = runner.local->get_abs_origin( );
 			const c_vector rv = runner.local->get_velocity( );
-			if ( !( fl & fl_onground ) && mt == e_move_types::move_type_walk && rv.m_z >= pin - 25.f && rv.m_z <= 35.f &&
+			if ( !( fl & fl_onground ) && mt == e_move_types::move_type_walk && rv.m_z >= pin - 1.5f && rv.m_z <= 35.f &&
 			     ( rv.length_2d( ) > 0.f || v0.length_2d( ) == 0.f ) &&
-			     ro.m_z >= sf.top_z - 2.5f && ro.m_z <= sf.top_z + 3.0f ) {
+			     ro.m_z >= sf.top_z - 0.60f && ro.m_z <= sf.top_z + 0.65f ) {
 				clear_pin_plan( );
 				out_cmd    = probe;
 				out_pinned = rv.m_z >= pin - 12.f;
@@ -1130,16 +1133,21 @@ namespace
 
 		/* Check the short unduck window on shallow crossings. */
 		const auto try_silent_unduck_pin = [ & ]( ) -> bool {
-			if ( !duck0 || !auto_crouch || !sf.has_flat_top )
+			if ( !auto_crouch || !sf.has_flat_top || ( !duck0 && k_cross != 1 ) )
 				return false;
 			runner.restore( );
 			const float st0 = runner.local->get_stamina( );
 			int ks          = -1;
 			float fs = 0.f, zs = 0.f;
-			if ( !crossing_ticks( sf.top_z, o0.m_z - 9.f, v0.m_z, 36.f, pin, dt, ks, fs, &zs ) ||
+			// A standing approach can tuck this tick and release on the
+			// crossing. Only issue the tuck after simulating both commands.
+			const float standing_z = o0.m_z - ( duck0 ? 9.f : 0.f );
+			if ( !crossing_ticks( sf.top_z, standing_z, v0.m_z, 36.f, pin, dt, ks, fs, &zs ) ||
 			     ( zs - sf.top_z ) <= 0.02f || ( zs - sf.top_z ) > 2.05f )
 				return false;
-			static constexpr float k_exit[ 4 ][ 2 ] = {
+			static constexpr float k_exit[][ 2 ] = {
+				{ 0.04f, 1.f },
+				{ 0.f, 1.f },
 				{ 0.98f, 0.20f },
 				{ 0.92f, 0.39f },
 				{ 0.80f, 0.60f },
@@ -1162,9 +1170,10 @@ namespace
 					const int mt      = runner.local->get_move_type( );
 					const c_vector ro = runner.local->get_abs_origin( );
 					const c_vector rv = runner.local->get_velocity( );
-					if ( !( fl & fl_onground ) && mt == e_move_types::move_type_walk &&
-					     rv.m_z >= pin - 12.f && rv.m_z <= 15.f &&
-					     ro.m_z >= sf.top_z - 0.5f && ro.m_z <= sf.top_z + 2.5f &&
+					if ( !( fl & ( fl_onground | fl_ducking ) ) && mt == e_move_types::move_type_walk &&
+					     rv.m_z >= pin - 1.5f && rv.m_z <= 15.f &&
+					     ro.m_z >= sf.top_z - 0.5f && ro.m_z <= sf.top_z + 0.65f &&
+					     ( rv.length_2d( ) > 0.f || v0.length_2d( ) == 0.f ) &&
 					     runner.local->get_stamina( ) <= st0 + 1.f ) {
 						out_cmd    = probe;
 						out_pinned = true;
@@ -1175,7 +1184,11 @@ namespace
 				}
 			} else if ( ks == 1 ) {
 				const float g0 = lip_gap( sf, o0, mins, maxs );
-				for ( const float gt : { -0.04f, -0.10f, -0.22f, -0.40f } ) {
+				const float scale = ( 64.f * dt ) * ( 64.f * dt );
+				const float entry_speed = v0.m_x * tangent.m_x + v0.m_y * tangent.m_y;
+				float best_speed = -FLT_MAX;
+				bool tight = false;
+				for ( const float gt : { -0.04f * scale, -0.01f * scale, -0.10f * scale, -0.22f * scale, -0.40f * scale } ) {
 					if ( sims_used >= sim_cap - 4 || budget.expired( ) )
 						break;
 					const float want_cl = ( g0 - gt ) / dt;
@@ -1192,42 +1205,74 @@ namespace
 					const float v1z = runner.local->get_velocity( ).m_z;
 					if ( ( fl1 & fl_onground ) || mt1 != e_move_types::move_type_walk || !( fl1 & fl_ducking ) )
 						continue;
+					const float gap1 = lip_gap( sf, runner.local->get_abs_origin( ), mins, maxs );
+					const c_vector v1 = runner.local->get_velocity( );
+					if ( gap1 >= 0.f )
+						continue;
 					if ( !g_prediction.snapshot_save( 0 ) )
 						continue;
 					const float saved_bounds = runner.bounds;
-					for ( const auto& d : k_exit ) {
+					const auto try_release = [ & ]( float p2_yaw, float p2_wish ) {
 						if ( sims_used >= sim_cap || budget.expired( ) )
-							break;
+							return;
 						runner.restore( );
 						g_prediction.snapshot_load( 0 );
 						runner.bounds          = saved_bounds;
-						const float ox         = tangent.m_x * d[ 0 ] + sf.n_xy.m_x * d[ 1 ];
-						const float oy         = tangent.m_y * d[ 0 ] + sf.n_xy.m_y * d[ 1 ];
-						const float p2_yaw     = rad2deg( std::atan2f( oy, ox ) );
 						c_user_cmd p2          = *live_cmd;
 						p2.m_view_point.m_y    = raw_yaw;
-						set_world_move( &p2, p2_yaw, k_wish_max, false );
+						set_world_move( &p2, p2_yaw, p2_wish, false );
 						runner.step( p2, 1, true );
 						++sims_used;
 						const int fl2     = runner.local->get_flags( );
 						const int mt2     = runner.local->get_move_type( );
 						const c_vector o2 = runner.local->get_abs_origin( );
 						const c_vector v2 = runner.local->get_velocity( );
-						if ( !( fl2 & fl_onground ) && mt2 == e_move_types::move_type_walk &&
-						     v2.m_z >= pin - 12.f && v2.m_z <= 15.f &&
-						     o2.m_z >= sf.top_z - 0.5f && o2.m_z <= sf.top_z + 2.5f &&
+						if ( !( fl2 & ( fl_onground | fl_ducking ) ) && mt2 == e_move_types::move_type_walk &&
+						     v2.m_z >= pin - 1.5f && v2.m_z <= 15.f &&
+						     o2.m_z >= sf.top_z - 0.5f && o2.m_z <= sf.top_z + 0.65f &&
+						     ( v2.length_2d( ) > 0.f || v0.length_2d( ) == 0.f ) &&
 						     runner.local->get_stamina( ) <= st0 + 1.f ) {
+							const float speed = v2.m_x * tangent.m_x + v2.m_y * tangent.m_y;
+							const float gap2 = lip_gap( sf, o2, mins, maxs );
+							const bool close = std::fabsf( gap2 ) <= 0.02f;
+							if ( ( tight && !close ) || ( close == tight && speed <= best_speed ) )
+								return;
+							best_speed = speed;
+							tight = close;
 							s_next_pin.cmd  = live_cmd->m_command_number + 1;
 							s_next_pin.yaw  = p2_yaw;
-							s_next_pin.wish = k_wish_max;
+							s_next_pin.wish = p2_wish;
 							s_next_pin.duck = false;
 							out_cmd         = p1;
 							out_pinned      = false;
 							out_end_vz      = v1z;
-							runner.restore( );
-							return true;
+						}
+					};
+					for ( const float exit_gap : { 0.001f, 0.004f, 0.015f, 0.04f, 0.10f } ) {
+						float yaw = 0.f, wish = 0.f;
+						make_wallstrafe_move( sf, tangent, v1, ( gap1 - exit_gap ) / dt, false, k_acc, max_spd, yaw, wish );
+						try_release( yaw, wish );
+						if ( tight && best_speed >= entry_speed )
+							break;
+					}
+					// Standing up may momentarily recategorize the hull on top.
+					// Try more forward input if the air solution lost speed.
+					if ( best_speed < entry_speed ) {
+						for ( float angle : { 5.f, 8.f, 11.f, 14.f, 18.f, 22.f, 26.f, 30.f, 34.f, 38.f, 42.f, 46.f, 50.f, 54.f, 58.f, 62.f } ) {
+							if ( sims_used >= sim_cap || budget.expired( ) )
+								break;
+							const float a = deg2rad( angle );
+							const float x = tangent.m_x * std::cosf( a ) + sf.n_xy.m_x * std::sinf( a );
+							const float y = tangent.m_y * std::cosf( a ) + sf.n_xy.m_y * std::sinf( a );
+							try_release( rad2deg( std::atan2f( y, x ) ), k_wish_max );
 						}
 					}
+					if ( tight && best_speed >= entry_speed )
+						break;
+				}
+				if ( best_speed > -FLT_MAX ) {
+					runner.restore( );
+					return true;
 				}
 			}
 			return false;
@@ -1409,7 +1454,7 @@ namespace
 		const float c0     = closing_vel( sf, v0 );
 		const float vxy    = v0.length_2d( );
 		const float auth   = k_acc * max_spd * ( duck ? k_duck_crop : 1.f );
-		const float hs     = ( k_cross <= 2 ) ? 0.08f : 0.02f;
+		const float hs     = 0.02f;
 		const float lim_lo = c0 - auth;
 		const float lim_hi = std::max( c0, std::min( c0 + auth, 30.f ) );
 
@@ -1433,7 +1478,18 @@ namespace
 		const float time_left = std::max( 1, k_cross - 1 ) * dt;
 		const float need_cl   = ( g - hs ) / time_left;
 
-		if ( gd.act == 'D' ) {
+		// Once lined up, use the spare approach ticks for alternating strafes.
+		// Leave enough authority to return to the same gap on the next tick.
+		const float along = v0.m_x * tangent.m_x + v0.m_y * tangent.m_y;
+		// Reversing +/-15 gives a 30 u/s delta, the peak of AirAccelerate's
+		// speed gain. Leave a small margin if acceleration is the limit.
+		const float swing = std::min( 15.f, 0.495f * auth );
+		const bool accelerate = k_cross >= 5 && duck == duck0 && along > 30.f && swing > 1.f &&
+		                        std::fabsf( g - hs ) <= 0.002f && std::fabsf( c0 ) <= swing + 0.1f;
+		if ( accelerate ) {
+			want_cl = -swing;
+			make_wallstrafe_move( sf, tangent, v0, want_cl, duck, k_acc, max_spd, yaw, wish );
+		} else if ( gd.act == 'D' ) {
 			turn_closing( sf, v0, gd.v, duck, k_acc, yaw, wish );
 			want_cl = std::clamp( c0 + gd.v, lim_lo, lim_hi );
 		} else if ( gd.act == 'L' && gd.v > lim_hi ) {
@@ -1502,6 +1558,12 @@ namespace
 		const float into_cross = tangent.m_x * ( -sf.n_xy.m_y ) - tangent.m_y * ( -sf.n_xy.m_x );
 		const float into_sign  = ( into_cross >= 0.f ) ? 1.f : -1.f;
 		const bool need_climb  = o0.m_z < sf.top_z - 0.55f;
+		const float dt = g_interfaces.m_global_vars_base->m_interval_per_tick;
+		auto* const col = runner.local->get_collideable( );
+		if ( !col )
+			return false;
+		const c_vector mins = col->get_obb_mins( ), maxs = col->get_obb_maxs( );
+		const float gap0 = lip_gap( sf, o0, mins, maxs );
 
 		struct score_t {
 			bool valid      = false;
@@ -1581,6 +1643,7 @@ namespace
 			const float c1           = closing_vel( sf, v1 );
 			const float fwd1         = v1.m_x * tangent.m_x + v1.m_y * tangent.m_y;
 			const float auth1        = k_acc * max_spd * ( duck_next ? k_duck_crop : 1.f );
+			const float gap1         = lip_gap( sf, runner.local->get_abs_origin( ), mins, maxs );
 
 			const float targets[ 5 ] = {
 				std::min( c1 + auth1, 30.f ),
@@ -1592,9 +1655,12 @@ namespace
 
 			int qual         = 0;
 			const int n_try  = ( fwd1 > 40.f ) ? 8 : 5;
-			for ( int i = 0; i < n_try && !budget.expired( ); ++i ) {
+			const bool near_lip = sf.has_flat_top && std::fabsf( gap1 ) < 0.5f;
+			for ( int i = near_lip ? -1 : 0; i < n_try && !budget.expired( ); ++i ) {
 				float yaw = raw_yaw, wish = 0.f;
-				if ( fwd1 > 40.f ) {
+				if ( i == -1 ) {
+					press_closing( sf, c1, ( gap1 - 0.001f ) / dt, duck_next, k_acc, yaw, wish );
+				} else if ( fwd1 > 40.f ) {
 					if ( i == 0 ) {
 						yaw  = std::remainderf( tang_yaw + into_sign * 89.2f, 360.f );
 						wish = k_wish_max;
@@ -1631,7 +1697,10 @@ namespace
 				const c_vector p2 = runner.local->get_abs_origin( );
 				const c_vector v2 = runner.local->get_velocity( );
 				out_t1_z          = std::max( out_t1_z, p2.m_z );
-				if ( v2.m_z >= pin - 1.5f && v2.m_z <= 35.f && p2.m_z >= std::min( s1_z - 0.12f, sf.top_z - 0.65f ) )
+				const float hold_z = need_climb ? s1_z - 0.12f : std::max( s1_z - 0.12f, sf.top_z - 0.65f );
+				if ( v2.m_z >= pin - 1.5f && v2.m_z <= 35.f && p2.m_z >= hold_z && p2.m_z <= sf.top_z + 0.65f &&
+				     ( !near_lip || lip_gap( sf, p2, mins, maxs ) <= k_dist_eps ) &&
+				     ( v2.length_2d( ) > 0.f || fwd1 == 0.f ) )
 					return 2;
 				if ( v2.m_z >= pin - 20.f )
 					qual = std::max( qual, 1 );
@@ -1665,9 +1734,10 @@ namespace
 			s.c1_into    = closing_vel( sf, v1 );
 			s.fwd1       = v1.m_x * tangent.m_x + v1.m_y * tangent.m_y;
 			s.crest_lock = ( v1.m_z >= pin - 0.65f && v1.m_z <= 35.f &&
-			                 p1.m_z >= sf.top_z - 0.60f &&
+			                 p1.m_z >= sf.top_z - 0.60f && p1.m_z <= sf.top_z + 0.65f &&
 			                 ( !need_climb || p1.m_z >= o0.m_z ) );
-			s.pin_ok     = s.crest_lock || ( v1.m_z >= pin - 5.5f && v1.m_z <= 35.f && p1.m_z >= o0.m_z - 0.30f );
+			s.pin_ok     = s.crest_lock || ( v1.m_z >= pin - 5.5f && v1.m_z <= 35.f && p1.m_z >= o0.m_z - 0.30f &&
+			                                 p1.m_z <= sf.top_z + 0.65f );
 			s.same_duck  = duck == duck0;
 			s.cmd        = first_cmd;
 
@@ -1696,6 +1766,19 @@ namespace
 			const float wish_cap = std::min( k_wish_max * crop, max_spd );
 			const float c_lo_lim = c0 - auth;
 			const float c_hi_lim = std::max( c0, std::min( c0 + auth, 30.f ) );
+
+			// A fixed yaw can gradually carry the hull off a steep bevel.
+			// Re-center on the measured lip before spending time on the fan.
+			if ( sf.has_flat_top && duck == duck0 && std::fabsf( gap0 ) < 0.5f ) {
+				for ( float target : { 0.001f, 0.004f, 0.012f, 0.02f } ) {
+					if ( budget.expired( ) )
+						break;
+					const float closing = ( gap0 - target ) / dt;
+					float yaw = 0.f, wish = 0.f;
+					make_wallstrafe_move( sf, tangent, v0, closing, duck, k_acc, max_spd, yaw, wish );
+					eval_move( yaw, wish, duck, true );
+				}
+			}
 
 			/* 1. Analytical wall-strafe candidates first (wc gives unit direction cosines -> pass full k_wish_max) */
 			const auto ws_opt = n_tb::wallstrafe::candidates( c0, fwd0, wish_cap, k_acc );
