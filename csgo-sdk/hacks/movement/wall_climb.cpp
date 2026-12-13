@@ -259,7 +259,7 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 		m_steer.valid = m_steer.steer = false;
 		m_holding = false;
 	} else {
-		m_wall_entry_speed = 0.f;
+		m_setup_cmd = -1;
 		show_wall_slope( );
 	}
 	m_viz.valid = false;
@@ -388,38 +388,56 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 
 	trace_t wall_tr{ };
 	const float xy = start_vel.length_2d( );
-	const bool approach = advanced_on && !start_solid && !start_pinned && ( !on_ground || ( cmd->m_buttons & in_jump ) );
+	// No automatic spot walking, sideways pin exits or unstick fans in
+	// Advanced. Ground movement belongs to the player until the jump.
+	if ( advanced_on && ( start_solid || ( on_ground && !( cmd->m_buttons & in_jump ) ) ) ) {
+		m_spot.valid = false;
+		return;
+	}
+	bool recheck_only = false;
 	const auto advanced_wall = [ & ] {
-		// Sweep along the route first, then sample the surrounding faces.
-		// A far face must be approaching. Parallel walls only get a small pull.
-		const float reach = std::clamp( xy * 0.45f, 3.f, 192.f );
+		// A low strip can see the wall below a protruding lamp, trim or
+		// arch. The actual catch still has to work with the full player hull.
+		const float reach = std::max( 0.25f, xy * ipt * 2.f + 0.1f );
 		float best = FLT_MAX;
-		for ( int i = xy > 1.f ? -1 : 0; i < 8; ++i ) {
-			const float a = deg2rad( static_cast< float >( i * 45 ) );
-			const c_vector dir = i < 0 ? c_vector( start_vel.m_x / xy, start_vel.m_y / xy, 0.f ) : c_vector( std::cosf( a ), std::sinf( a ), 0.f );
+		const bool previous = m_wig_cmd == cmd->m_command_number - 1;
+		const auto probe = [ & ]( const c_vector& dir, const c_vector& lo, const c_vector& hi ) {
 			trace_t t{ };
-			ray_t ray( origin, origin + dir * ( i < 0 ? reach : 3.f ), mins, maxs );
+			ray_t ray( origin, origin + dir * reach, lo, hi );
 			g_interfaces.m_engine_trace->trace_ray( ray, mask_playersolid, &filter, &t );
 			const c_vector n = t.m_plane.m_normal;
 			if ( !t.did_hit( ) || t.m_start_solid || ( t.m_hit_entity && t.m_hit_entity->is_player( ) ) ||
 			     botox_is_ladder_trace( t ) || std::fabsf( n.m_z ) > k_wall_nz || n.length_2d( ) < 0.9f )
-				continue;
-			const float d = n_tb::hull_plane_dist( t, mins, maxs );
+				return;
+			const float d = n_tb::hull_plane_dist( t, lo, hi );
 			const float gap = face_gap( origin, n, d, start_ducking );
 			const float closing = -start_vel.m_x * n.m_x - start_vel.m_y * n.m_y;
-			if ( !std::isfinite( gap ) || gap < -k_contact || ( gap > 2.f && ( closing * 0.45f < gap || i >= 0 ) ) )
-				continue;
-			const bool following = m_wig_cmd == cmd->m_command_number - 1 && face_d( n, m_wig_n ) > 0.999f;
-			if ( gap > k_contact && closing < -1.f && !( following && gap < 0.5f ) )
-				continue;
-			const float score = gap <= k_contact ? ( t.m_disp_flags ? -2.f : -1.f ) + gap : gap / std::max( closing, 1.f );
+			if ( !advanced::near_face( gap, closing, ipt ) || ( gap > k_contact && closing < -1.f ) )
+				return;
+			const bool following = previous && face_d( n, m_wig_n ) > 0.999f;
+			const float score = gap - ( following ? 0.10f : 0.f ) - ( t.m_disp_flags ? 0.025f : 0.f );
 			if ( score < best ) {
 				best = score;
 				wall_tr = t;
 				wall_tr.m_plane.m_distance = d;
 			}
+		};
+		if ( previous )
+			probe( { -m_wig_n.m_x, -m_wig_n.m_y, 0.f }, mins, maxs );
+		if ( xy > 1.f )
+			probe( { start_vel.m_x / xy, start_vel.m_y / xy, 0.f }, mins, maxs );
+		for ( int i = 0; i < 8; ++i ) {
+			const float a = deg2rad( static_cast< float >( i * 45 ) );
+			const c_vector dir( std::cosf( a ), std::sinf( a ), 0.f );
+			probe( dir, mins, maxs );
+			probe( dir, { mins.m_x, mins.m_y, 0.1f }, { maxs.m_x, maxs.m_y, 4.f } );
 		}
-		return best < FLT_MAX;
+		// At the top of a short wall the next hull can already be above
+		// the face. Only allow the saved move if it still lands right now.
+		recheck_only = best == FLT_MAX && !on_ground && cmd->m_command_number == m_setup_cmd;
+		if ( recheck_only )
+			wall_tr.m_plane.m_normal = m_setup_normal;
+		return best < FLT_MAX || recheck_only;
 	};
 	// wall end corner ( disp wall + brush ) = the disp face, lips live there: the first axis hit parked flush on the brush ( lab P86 disp453
 	// first 911 -> 951, the other walls same )
@@ -452,8 +470,10 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 	// pinned off the touch range ( an exit or your keys left a lip edge pin 0.18u out ): still exit it
 	// in solid every trace starts solid = no wall seen ( before: return, your keys froze you till CheckStuck )
 	bool far_pin = false, frozen = false;
-	if ( !( approach ? advanced_wall( ) : find_wall( k_contact, true ) ) ) {
+	if ( !( advanced_on ? advanced_wall( ) : find_wall( k_contact, true ) ) ) {
 		m_holding = false;
+		if ( advanced_on )
+			return;
 		if ( start_solid )
 			frozen = true, ++s_count[ wc_frozen ];
 		else if ( !start_pinned || !find_wall( k_pin_reach, false ) )
@@ -506,7 +526,7 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 		++s_count[ wc_yield ];
 		return;
 	}
-	if ( !on_ground && !approach )
+	if ( !on_ground && !advanced_on )
 		m_active_cmd = cmd->m_command_number;
 	// air stuck on the same key publishes a wall hug every air tick by a wall, pin or not: only a catch takes the cmd from it
 	const bool as_steers    = g_air_stuck_owns_cmd;
@@ -584,8 +604,6 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 			eflags |= 1 << 12;
 	};
 	const auto slowed = [ & ]( const c_vector& v ) {
-		if ( advanced_on )
-			return !n_tb::wallstrafe::retains_speed( xy, v.length_2d( ) );
 		if ( !GET_VARIABLE( g_variables.m_wall_climb_prevent_slow, bool ) )
 			return false;
 		const float old_xy = start_vel.length_2d( );
@@ -689,7 +707,7 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 	// catches +20%, 32 +34%. your own along wish = no spot ( you walk on purpose )
 	const auto spot = [ & ]( ) {
 		auto& j          = m_spot;
-		const float reach = advanced_on ? 32.f : static_cast< float >( std::clamp( GET_VARIABLE( g_variables.m_wall_climb_spot_reach, int ), 0, 32 ) );
+		const float reach = static_cast< float >( std::clamp( GET_VARIABLE( g_variables.m_wall_climb_spot_reach, int ), 0, 32 ) );
 		const c_vector t( wall_n.m_y, -wall_n.m_x, 0.f );
 		float rx, ry;
 		world_wish( keys.m_view_point.m_y, g_movement.m_user_forward_move_raw, g_movement.m_user_side_move_raw, rx, ry );
@@ -1123,55 +1141,63 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 		return true;
 	};
 	const bool steered = !on_ground && !frozen && ( steer_air( ) || follow_air( ) );
-	if ( approach ) {
+	if ( advanced_on ) {
 		m_spot.valid = false;
 		if ( you_leave || ( as_steers && on_ground ) )
 			return;
 		const float inv = 1.f / wall_n.length_2d( );
 		const float nx = wall_n.m_x * inv, ny = wall_n.m_y * inv;
-		float wx, wy;
-		world_wish( you.m_view_point.m_y, you.m_forward_move, you.m_side_move, wx, wy );
-		const float along = start_vel.m_y * nx - start_vel.m_x * ny;
-		const float sign = ( std::fabsf( along ) > 0.01f ? along : wy * nx - wx * ny ) < 0.f ? -1.f : 1.f;
 		const auto state = [ & ]( const c_vector& p, const c_vector& v, bool duck, bool ground ) {
 			const float gap = static_cast< float >( face_gap_d( p, wall_n, wall_tr.m_plane.m_distance, duck ) ) * inv;
-			return advanced::state_t{ gap, -v.m_x * nx - v.m_y * ny, sign * ( v.m_y * nx - v.m_x * ny ), p.m_z, v.m_z,
+			return advanced::state_t{ gap, -v.m_x * nx - v.m_y * ny, v.m_y * nx - v.m_x * ny, p.m_z, v.m_z,
 			                          duck, ground, local->get_move_type( ) == move_type_walk && ( ground || !pinned( v ) ) };
 		};
 		const auto command = [ & ]( const advanced::move_t& m ) {
 			if ( m.keys )
-				return keys;
-			const float x = -nx * m.into - ny * sign * m.along, y = -ny * m.into + nx * sign * m.along;
-			return with( rad2deg( std::atan2f( y, x ) ), std::min( 450.f, std::hypot( x, y ) ), m.duck );
+				return you;
+			return with( wall_yaw, m.into, m.duck );
 		};
-		const float max_speed = local->get_max_speed( );
-		if ( on_ground || !consecutive || ( m_wig_cmd == cmd->m_command_number - 1 && face_d( wall_n, m_wig_n ) < 0.999f ) )
-			m_wall_entry_speed = xy;
 		const auto spacing = []( float p ) { return std::nextafterf( std::fabsf( p ), FLT_MAX ) - std::fabsf( p ); };
 		const float grid = std::max( { 1.9073486e-6f, spacing( origin.m_x ) * std::fabsf( nx ), spacing( origin.m_y ) * std::fabsf( ny ) } );
-		advanced::input_t input{ state( origin, start_vel, start_ducking, on_ground ), ipt, fr_acc, max_speed > 1.f ? max_speed : 250.f,
-		                         grid, m_jump_hop ? m_ground_z - k_low_ledge : -FLT_MAX, user_duck, disp_wall, on_ground, m_wall_entry_speed };
-		if ( !advanced::approach_due( input ) )
-			return;
+		advanced::input_t input{ state( origin, start_vel, start_ducking, on_ground ), ipt, fr_acc,
+		                         grid, m_jump_hop ? m_ground_z - k_low_ledge : -FLT_MAX, user_duck, disp_wall, on_ground };
+		input.planned = cmd->m_command_number == m_setup_cmd && face_d( wall_n, m_setup_normal ) > 0.9999f;
+		input.next = { m_setup_into, m_setup_duck };
+		m_setup_cmd = -1;
 		if ( on_ground ) {
 			const float impulse = sv_jump_impulse ? sv_jump_impulse->get_float( ) : 301.993377f;
 			const float gravity = sv_gravity ? sv_gravity->get_float( ) : 800.f;
 			input.min_launch = k_jump_share * ( impulse * std::clamp( 1.f - stamina / 100.f, 0.f, 1.f ) - gravity * ipt );
 		}
-		commit_end = k_commit_sims;
-		const auto selected = advanced::search( input, [ & ]( const advanced::move_t& m, advanced::state_t& q ) {
+		const int tick_base = local->get_tick_base( );
+		commit_end = 6;
+		const auto probe = [ & ]( const advanced::move_t& m, advanced::state_t& q, bool next ) {
 			sim_out_t o{ };
-			if ( !sim( command( m ), o ) )
+			if ( next )
+				local->get_tick_base( ) = tick_base + 1;
+			const bool ok = next ? chain( command( m ), o ) : sim( command( m ), o );
+			if ( next )
+				local->get_tick_base( ) = tick_base;
+			if ( !ok )
 				return false;
 			q = state( o.m_origin, o.m_vel, ( o.m_flags & fl_ducking ) != 0, ( o.m_flags & fl_onground ) != 0 );
 			return true;
-		} );
+		};
+		const auto selected = advanced::search( input,
+		    [ & ]( auto m, auto& q ) { return probe( m, q, false ); },
+		    [ & ]( auto m, auto& q ) { return probe( m, q, true ); }, recheck_only );
+		if ( selected.setup && !as_steers ) {
+			m_setup_cmd = cmd->m_command_number + 1;
+			m_setup_into = selected.next.into;
+			m_setup_duck = selected.next.duck;
+			m_setup_normal = wall_n;
+		}
 		if ( selected.valid && !on_ground && ( !as_steers || selected.landed ) )
 			m_active_cmd = cmd->m_command_number;
-		if ( selected.valid && !selected.move.keys ) {
+		if ( selected.valid ) {
 			send( command( selected.move ) );
-			landed = selected.landed;
-			free_sent = !landed;
+			landed = selected.landed && ( !selected.move.keys || !m_jump_hop || selected.end.z > m_ground_z + k_land_above );
+			free_sent = !selected.landed;
 			if ( landed ) {
 				catch_kind = selected.move.duck == user_duck ? 1 : 2;
 				++s_count[ wc_land ];
@@ -1551,7 +1577,7 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 					branch = "keys_rob";
 			}
 		}
-	} else if ( on_ground && ( !advanced_on || xy < 5.f || m_spot.valid ) ) {
+	} else if ( on_ground ) {
 		m_holding = false;
 		branch    = "ground";
 		sim_out_t out{ };

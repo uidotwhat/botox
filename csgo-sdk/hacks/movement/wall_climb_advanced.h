@@ -1,178 +1,207 @@
 #pragma once
 
-#include "texturebug_wallstrafe.h"
+#include <algorithm>
+#include <cmath>
 
 namespace n_wall_climb::advanced
 {
-	// Horizontal coordinates relative to the selected wall. Positive closing
-	// points into it, positive along follows the player's original direction.
+	// Positive closing points into the wall. Only the player's own keys
+	// can supply a wish along the wall.
 	struct state_t {
 		float gap, closing, along, z, vz;
 		bool duck, ground, walk;
 		float speed( ) const { return std::hypot( closing, along ); }
 	};
 	struct move_t {
-		float into, along;
+		float into;
 		bool duck, keys = false;
 	};
 	struct input_t {
 		state_t start;
-		float dt, accel, max_speed, ulp, min_z;
+		float dt, accel, ulp, min_z;
 		bool duck, displacement, jump;
-		float entry_speed = 0.f;
 		float min_launch = 100.f;
+		bool planned = false;
+		move_t next{ };
 	};
 	struct result_t {
 		move_t move{ };
 		state_t end{ };
 		bool valid = false, landed = false;
 		int probes = 0;
+		bool setup = false;
+		move_t next{ };
 	};
 
-	// Distance still travelled toward the wall while turning into its tangent.
-	// Each press is perpendicular to velocity, so the turn need not brake XY.
-	inline float runout( float closing, float along, float turn, float dt )
+	inline bool near_face( float gap, float closing, float dt )
 	{
-		float distance = 0.f;
-		for ( int i = 0; i < 32 && closing > 0.f; ++i ) {
-			const float scale = turn / std::hypot( closing, along );
-			const float next = closing - along * scale;
-			along += closing * scale;
-			closing = next;
-			distance += std::max( closing, 0.f ) * dt;
-		}
-		return distance;
+		// No pull toward a parallel wall on the other side of a passage.
+		return gap >= -0.05f && gap <= 0.08f + std::max( 0.f, closing ) * dt * 2.f;
 	}
 
-	// Leave four ticks for rounding and weaker-than-expected air presses.
-	inline bool approach_due( const input_t& in )
+	inline bool can_land( const input_t& in, const state_t& q )
 	{
-		const float turn = std::min( 30.f, in.accel * std::min( in.max_speed, in.duck ? 153.f : 450.f ) );
-		const float buffer = std::max( 2.f, 4.f * in.dt * in.start.closing );
-		return in.start.gap <= buffer + runout( in.start.closing, in.start.along, turn, in.dt );
+		if ( !q.walk || !q.ground || q.z < in.min_z || !std::isfinite( q.speed( ) ) )
+			return false;
+		// Hitting the wall head-on can legitimately leave no horizontal
+		// velocity. Reject stops and reversals on a running pass.
+		return std::fabs( in.start.along ) <= 2.f || q.along * in.start.along > 0.f;
 	}
 
-	// Every accepted move is simulated from the live start. The adapter can
-	// stop the search at any point without discarding a verified result.
-	template < class Predict >
-	result_t search( const input_t& in, Predict predict )
+	inline float press( const state_t& s, float target, bool duck, const input_t& in )
+	{
+		const float closing = ( s.gap - target ) / in.dt;
+		const float dv = closing - s.closing;
+		if ( dv == 0.f )
+			return 0.f;
+		const float wish = std::max( std::fabs( dv ) / in.accel, std::copysign( 1.f, dv ) * closing );
+		return std::copysign( std::min( 450.f, wish / ( duck ? 0.34f : 1.f ) ), dv );
+	}
+
+	template < class Predict, class Preview >
+	result_t search( const input_t& in, Predict predict, Preview preview, bool recheck_only = false )
 	{
 		const auto& s = in.start;
-		const float speed = s.speed( );
-		const float margin = in.displacement ? 0.f : std::max( 0.002f, 4.f * in.ulp );
-		const auto crop = []( bool duck ) { return duck ? 0.34f : 1.f; };
-		const auto cap = [ & ]( bool duck ) { return std::min( in.max_speed, 450.f * crop( duck ) ); };
-		const float turn = std::min( 30.f, in.accel * cap( in.duck ) );
-		const bool near_wall = s.gap <= 0.08f + std::max( s.closing, 0.f ) * in.dt;
-		const bool catch_now = !s.ground && near_wall && s.vz <= 20.f;
-		const int limit = catch_now ? 64 : ( in.jump ? 24 : 12 );
+		const float margin = in.displacement ? in.ulp : std::max( 0.002f, 4.f * in.ulp );
+		const bool catching = !in.jump && s.vz <= 150.f;
+		const int limit = catching ? 64 : ( in.jump ? 24 : 10 );
 		result_t best;
 		move_t tried[ 64 ];
-		float best_cost = 0.f, best_speed = 0.f;
+		int unique = 0;
+		float best_cost = 0.f;
 		bool done = false;
-		const auto test = [ & ]( move_t m, bool recover = false ) {
+		const auto test = [ & ]( move_t m, state_t* measured = nullptr ) {
 			if ( done )
 				return;
-			for ( int i = 0; i < best.probes; ++i )
-				if ( tried[ i ].keys == m.keys && tried[ i ].duck == m.duck && tried[ i ].into == m.into && tried[ i ].along == m.along )
+			for ( int i = 0; i < unique; ++i )
+				if ( tried[ i ].keys == m.keys && tried[ i ].duck == m.duck && tried[ i ].into == m.into )
 					return;
 			state_t q{ };
 			if ( best.probes >= limit || !predict( m, q ) ) {
 				done = true;
 				return;
 			}
-			tried[ best.probes++ ] = m;
-			const float xy = q.speed( );
-			if ( !q.walk || !std::isfinite( xy ) || !std::isfinite( q.gap ) || ( s.along > 2.f && q.along <= 0.f ) ||
-			     ( speed > 1.f && xy < 1.f ) || ( in.jump && ( q.ground || q.vz < in.min_launch ) ) )
+			tried[ unique++ ] = m;
+			++best.probes;
+			if ( !q.walk || !std::isfinite( q.speed( ) ) || !std::isfinite( q.gap ) )
 				return;
-			// Compare actual landing speeds too. A zero-speed seam pin or
-			// a stance change onto a lower floor is never a successful climb.
+			if ( measured )
+				*measured = q;
 			if ( q.ground ) {
-				if ( s.ground || q.z < in.min_z || ( !m.keys && q.z < s.z - 10.f && in.duck && !m.duck ) )
+				if ( in.jump || !can_land( in, q ) )
 					return;
-			} else if ( m.duck != in.duck || q.gap < -in.ulp )
-				return;
-			const float remaining = std::max( 0.f, q.gap - margin );
-			const float stop = runout( q.closing, std::max( 0.f, q.along ), turn, in.dt );
-			// Prefer a close, stable park. A press that merely reaches the
-			// plane with excess closing speed will clip on the following tick.
-			float cost = remaining + 3.f * std::max( 0.f, stop - remaining );
-			if ( q.gap < margin )
-				cost += 0.05f;
-			// Only spend room on an outward strafe while rising, with a
-			// measured gain and enough acceleration to return next tick.
-			if ( recover && q.vz > 0.f && xy > speed && q.along > s.along && q.gap > margin &&
-			     q.gap <= 0.45f && ( q.gap - margin ) / in.dt - q.closing < turn )
-				cost = -1.f;
-			if ( q.ground )
-				cost = 0.f;
-			const bool keeps = xy + 0.05f >= speed, kept = best_speed + 0.05f >= speed;
-			if ( best.valid ) {
-				if ( keeps != kept ) {
-					if ( !keeps )
-						return;
-				} else if ( !keeps && std::fabs( xy - best_speed ) > 0.05f ) {
-					if ( xy < best_speed )
-						return;
-				} else if ( q.ground != best.landed ) {
-					if ( !q.ground )
-						return;
-				} else if ( cost > best_cost + in.ulp || ( std::fabs( cost - best_cost ) <= in.ulp && xy <= best_speed ) )
+				// Compare actual catches first. A full-speed miss used to
+				// displace a valid catch after a small collision loss.
+				if ( best.landed && ( q.z < best.end.z - 0.5f ||
+				     ( q.z <= best.end.z + 0.5f && std::fabs( q.along ) <= std::fabs( best.end.along ) + 0.01f ) ) )
 					return;
+			} else {
+				if ( best.landed || best.setup || m.duck != in.duck || q.gap < -in.ulp || ( in.jump && q.vz < in.min_launch ) )
+					return;
+				const float loss = std::max( 0.f, std::fabs( s.along ) - std::fabs( q.along ) );
+				if ( std::fabs( s.along ) > 2.f && q.along * s.along <= 0.f )
+					return;
+				float cost = std::fabs( q.gap - margin ) + loss * in.dt + 0.25f * std::fabs( q.closing ) * in.dt;
+				if ( !in.displacement && q.gap < margin * 0.5f )
+					cost += 0.01f;
+				if ( best.valid && cost >= best_cost )
+					return;
+				best_cost = cost;
 			}
-			best = { m, q, true, q.ground, best.probes };
-			best_cost = cost;
-			best_speed = xy;
+			best.move = m;
+			best.end = q;
+			best.valid = true;
+			best.landed = q.ground;
+			best.setup = false;
 		};
-		test( { 0.f, 0.f, in.duck, true } );
-		test( { 0.f, 0.f, in.duck } );
-		if ( !in.jump && speed + 0.05f < in.entry_speed && s.vz > 75.f && s.along > 1.f && s.gap < 0.05f ) {
-			const float swing = 0.45f * turn;
-			const auto w = n_tb::wallstrafe::aligned_wish( s.closing, s.along, -swing - s.closing, cap( in.duck ), in.accel );
-			if ( w.gain > 0.f )
-				test( { w.into / crop( in.duck ), w.along / crop( in.duck ), in.duck }, true );
-		}
-		if ( speed > 1.f && s.closing > 0.f ) {
-			for ( float f : { 1.f, 0.75f, 0.5f, 0.25f } ) {
-				const float scale = f * turn / ( speed * in.accel * crop( in.duck ) );
-				test( { -s.along * scale, s.closing * scale, in.duck } );
-			}
-		}
-		const auto aim = [ & ]( float gap, bool duck ) {
-			if ( done )
-				return;
-			const float delta = ( s.gap - gap ) / in.dt - s.closing;
-			if ( delta == 0.f ) {
-				test( { 0.f, 0.f, duck } );
-				return;
-			}
-			const auto w = n_tb::wallstrafe::aligned_wish( s.closing, s.along, delta, cap( duck ), in.accel );
-			if ( w.gain > 0.f )
-				test( { w.into / crop( duck ), w.along / crop( duck ), duck } );
-			const float press = std::max( std::fabs( delta ) / in.accel, std::copysign( 1.f, delta ) * ( s.closing + delta ) );
-			test( { std::copysign( std::min( 450.f, press / crop( duck ) ), delta ), 0.f, duck } );
+
+		if ( in.planned && !in.jump )
+			test( in.next );
+		if ( recheck_only )
+			return best.landed ? best : result_t{ };
+		test( { 0.f, in.duck, true } );
+		state_t coast[ 2 ]{ };
+		test( { 0.f, in.duck }, &coast[ 0 ] );
+		if ( catching )
+			test( { 0.f, !in.duck }, &coast[ 1 ] );
+
+		// Measure vertical drift on angled faces and the actual change of
+		// hull on duck/unduck. The alternate stance is only sent on a catch.
+		const auto aim = [ & ]( int pass, float gap ) {
+			const bool duck = pass ? !in.duck : in.duck;
+			const auto& q = coast[ pass ];
+			state_t base = s;
+			if ( q.walk && !q.ground && q.duck == duck && std::fabs( q.closing - s.closing ) < 0.05f )
+				base.gap = q.gap + s.closing * in.dt;
+			test( { press( base, gap, duck, in ), duck } );
 		};
-		aim( margin + in.ulp, in.duck );
-		if ( in.jump && !best.valid )
-			for ( int i = 1; i <= 16 && !done; ++i )
-				test( { -i / 16.f, 0.f, in.duck } );
-		if ( !catch_now || done )
+		aim( 0, margin );
+		if ( in.jump ) {
+			if ( !best.valid )
+				for ( int i = 1; i <= 16 && !done; ++i )
+					test( { -i / 16.f, in.duck } );
 			return best;
-		// Try both stances before spending time resolving narrow brush seams.
-		for ( float gap : { 0.5f * in.ulp, 0.f, in.ulp, -in.ulp, 0.03125f } )
-			for ( bool duck : { in.duck, !in.duck } )
-				aim( gap, duck );
-		if ( best.landed && best_speed >= speed )
+		}
+		if ( !catching )
 			return best;
+		// Keep the first six probes useful even on a busy tick.
+		aim( 0, 0.5f * in.ulp );
+		aim( 1, 0.5f * in.ulp );
+		if ( best.landed )
+			return best;
+
+		// Try a few two-tick catches before spending the budget on fine
+		// presses. Re-run the first move for each independent second step.
+		const auto setup = [ & ]( const move_t& a ) {
+			for ( bool duck : { in.duck, !in.duck } ) {
+				state_t q{ }, end{ };
+				if ( best.probes + 2 > limit || !predict( a, q ) ) {
+					done = true;
+					break;
+				}
+				++best.probes;
+				if ( !q.walk || q.ground || q.duck != in.duck || q.gap < -in.ulp ||
+				     ( std::fabs( s.along ) > 2.f && s.along * q.along <= 0.f ) )
+					break;
+				const move_t b{ press( q, 0.5f * in.ulp, duck, in ), duck };
+				if ( !preview( b, end ) ) {
+					done = true;
+					break;
+				}
+				++best.probes;
+				if ( can_land( in, end ) ) {
+					best.move = a;
+					best.end = q;
+					best.setup = true;
+					best.next = b;
+					break;
+				}
+			}
+		};
+		if ( !done && best.valid && s.vz <= 35.f ) {
+			const move_t first = best.move;
+			setup( first );
+		}
+		for ( float gap : { 0.f, in.ulp, -in.ulp, 0.03125f } )
+			for ( int pass : { 0, 1 } )
+				aim( pass, gap );
+		if ( best.landed )
+			return best;
+		if ( !done && !best.setup && best.valid && s.vz <= 35.f ) {
+			setup( { press( s, in.ulp, in.duck, in ), in.duck } );
+			if ( !done && !best.setup )
+				setup( { 0.f, in.duck } );
+		}
+
 		const float unit = 0.03125f / ( in.accel * in.dt );
-		test( { 0.f, 0.f, !in.duck } );
+		const auto pair = [ & ]( float f ) {
+			for ( bool duck : { in.duck, !in.duck } )
+				test( { std::clamp( f * unit / ( duck ? 0.34f : 1.f ), -450.f, 450.f ), duck } );
+		};
 		for ( float f : { 0.1f, 0.4f, 1.f, 2.f, -0.1f, -0.4f } )
-			for ( bool duck : { in.duck, !in.duck } )
-				test( { f * unit / crop( duck ), 0.f, duck } );
-		for ( float f = 0.0005f; f <= 0.05f && !done; f *= 1.5f )
-			for ( bool duck : { in.duck, !in.duck } )
-				test( { f * unit / crop( duck ), 0.f, duck } );
+			pair( f );
+		for ( float f = 0.0005f; f <= 0.05f && !done && !best.landed; f *= 1.4f )
+			pair( f );
 		return best;
 	}
 }

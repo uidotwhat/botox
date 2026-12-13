@@ -45,7 +45,11 @@ namespace n_wall_climb
 		c_vector m_ck_org{ }, m_ck_vel{ };
 		float m_ck_fwd = 0.f, m_ck_side = 0.f, m_ck_yaw = 0.f;
 		float m_ground_z = -1e9f;
-		float m_wall_entry_speed = 0.f;
+		// A predicted second tick is only a hint. Recheck it from the live start.
+		int m_setup_cmd = -1;
+		float m_setup_into = 0.f;
+		bool m_setup_duck = false;
+		c_vector m_setup_normal{ };
 		bool m_jump_hop   = true; /* jump key on its ground tick or a rise past k_jump_vz: false = walked / slid off, the low ledge rule is off ( fall grab ) */
 		bool m_holding   = false;
 		int m_hold_buttons = 0; /* stance the hold plan was proven in */
