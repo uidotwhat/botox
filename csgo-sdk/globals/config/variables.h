@@ -1310,6 +1310,7 @@ namespace n_variables
 		ADD_VARIABLE( key_bind_t, m_air_freeze_key, key_bind_t( 0, 1 ) );
 		ADD_VARIABLE( bool, m_wall_climb, false );
 		ADD_VARIABLE( key_bind_t, m_wall_climb_key, key_bind_t( 0, 1 ) );
+		ADD_VARIABLE( bool, m_wall_climb_advanced, false );
 		ADD_VARIABLE( bool, m_wall_climb_prevent_slow, true );
 		ADD_VARIABLE( bool, m_wall_climb_duck, true );
 		ADD_VARIABLE( bool, m_wall_climb_pin_catch, false ); /* pin on a seam + hold till the lip: climbs, xy 0 ( 11-05 "stuck on vertical seams" ) */

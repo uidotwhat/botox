@@ -1,4 +1,5 @@
 #include "wall_climb.h"
+#include "wall_climb_advanced.h"
 #include "movement_internal.h"
 #include "texturebug.h"
 #include "texturebug_common.h"
@@ -253,7 +254,14 @@ void n_wall_climb::impl_t::show_wall_slope( )
 
 void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 {
-	show_wall_slope( );
+	const bool advanced_on = GET_VARIABLE( g_variables.m_wall_climb_advanced, bool );
+	if ( advanced_on ) {
+		m_steer.valid = m_steer.steer = false;
+		m_holding = false;
+	} else {
+		m_wall_entry_speed = 0.f;
+		show_wall_slope( );
+	}
 	m_viz.valid = false;
 
 	if ( const unsigned long long now = GetTickCount64( ); now >= s_log_next ) {
@@ -320,6 +328,9 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 	const bool start_ducking = ( local->get_flags( ) & fl_ducking ) != 0; /* WC T fd=: the hull you really have ( 12-01 log: d= is the key ) */
 	const float friction     = std::max( local->get_surface_friction( ), 0.01f );
 	const float stamina      = local->get_stamina( );
+	const float ipt = g_interfaces.m_global_vars_base->m_interval_per_tick;
+	if ( !( ipt > 0.f ) )
+		return;
 	const c_vector mins = collideable->get_obb_mins( ), maxs = collideable->get_obb_maxs( );
 	if ( on_ground )
 		m_ground_z = origin.m_z;
@@ -368,13 +379,48 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 	// exit memory ( lab P88 ): a pin exit try the server pinned again goes last this pin run. noise lab: crease pin, along -90 f30 simmed free
 	// every tick, START pinned 31 ticks ( stuck runs 8 -> 0 )
 	const int exit_prev = m_exit_cmd == cmd->m_command_number - 1 ? m_exit_sent : -1;
-	if ( !start_pinned || m_wc_cmd != cmd->m_command_number - 1 )
+	const bool consecutive = m_wc_cmd == cmd->m_command_number - 1;
+	if ( !start_pinned || !consecutive )
 		m_exit_bad = 0u;
 	else if ( exit_prev >= 0 )
 		m_exit_bad |= 1u << exit_prev;
 	m_wc_cmd = cmd->m_command_number;
 
 	trace_t wall_tr{ };
+	const float xy = start_vel.length_2d( );
+	const bool approach = advanced_on && !start_solid && !start_pinned && ( !on_ground || ( cmd->m_buttons & in_jump ) );
+	const auto advanced_wall = [ & ] {
+		// Sweep along the route first, then sample the surrounding faces.
+		// A far face must be approaching. Parallel walls only get a small pull.
+		const float reach = std::clamp( xy * 0.45f, 3.f, 192.f );
+		float best = FLT_MAX;
+		for ( int i = xy > 1.f ? -1 : 0; i < 8; ++i ) {
+			const float a = deg2rad( static_cast< float >( i * 45 ) );
+			const c_vector dir = i < 0 ? c_vector( start_vel.m_x / xy, start_vel.m_y / xy, 0.f ) : c_vector( std::cosf( a ), std::sinf( a ), 0.f );
+			trace_t t{ };
+			ray_t ray( origin, origin + dir * ( i < 0 ? reach : 3.f ), mins, maxs );
+			g_interfaces.m_engine_trace->trace_ray( ray, mask_playersolid, &filter, &t );
+			const c_vector n = t.m_plane.m_normal;
+			if ( !t.did_hit( ) || t.m_start_solid || ( t.m_hit_entity && t.m_hit_entity->is_player( ) ) ||
+			     botox_is_ladder_trace( t ) || std::fabsf( n.m_z ) > k_wall_nz || n.length_2d( ) < 0.9f )
+				continue;
+			const float d = n_tb::hull_plane_dist( t, mins, maxs );
+			const float gap = face_gap( origin, n, d, start_ducking );
+			const float closing = -start_vel.m_x * n.m_x - start_vel.m_y * n.m_y;
+			if ( !std::isfinite( gap ) || gap < -k_contact || ( gap > 2.f && ( closing * 0.45f < gap || i >= 0 ) ) )
+				continue;
+			const bool following = m_wig_cmd == cmd->m_command_number - 1 && face_d( n, m_wig_n ) > 0.999f;
+			if ( gap > k_contact && closing < -1.f && !( following && gap < 0.5f ) )
+				continue;
+			const float score = gap <= k_contact ? ( t.m_disp_flags ? -2.f : -1.f ) + gap : gap / std::max( closing, 1.f );
+			if ( score < best ) {
+				best = score;
+				wall_tr = t;
+				wall_tr.m_plane.m_distance = d;
+			}
+		}
+		return best < FLT_MAX;
+	};
 	// wall end corner ( disp wall + brush ) = the disp face, lips live there: the first axis hit parked flush on the brush ( lab P86 disp453
 	// first 911 -> 951, the other walls same )
 	const auto find_wall = [ & ]( const float reach, const bool count ) {
@@ -406,7 +452,7 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 	// pinned off the touch range ( an exit or your keys left a lip edge pin 0.18u out ): still exit it
 	// in solid every trace starts solid = no wall seen ( before: return, your keys froze you till CheckStuck )
 	bool far_pin = false, frozen = false;
-	if ( !find_wall( k_contact, true ) ) {
+	if ( !( approach ? advanced_wall( ) : find_wall( k_contact, true ) ) ) {
 		m_holding = false;
 		if ( start_solid )
 			frozen = true, ++s_count[ wc_frozen ];
@@ -460,7 +506,7 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 		++s_count[ wc_yield ];
 		return;
 	}
-	if ( !on_ground )
+	if ( !on_ground && !approach )
 		m_active_cmd = cmd->m_command_number;
 	// air stuck on the same key publishes a wall hug every air tick by a wall, pin or not: only a catch takes the cmd from it
 	const bool as_steers    = g_air_stuck_owns_cmd;
@@ -473,13 +519,14 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 	static auto sv_jump_impulse  = g_interfaces.m_convar->find_var( "sv_jump_impulse" );
 	static auto sv_gravity       = g_interfaces.m_convar->find_var( "sv_gravity" );
 	const float airaccel = std::max( sv_airaccelerate ? sv_airaccelerate->get_float( ) : 12.f, 0.1f );
-	const float ipt      = g_interfaces.m_global_vars_base->m_interval_per_tick;
 
 	const c_user_cmd keys = *cmd;
 	const bool user_duck  = ( keys.m_buttons & in_duck ) != 0;
 	// pin catch off ( default, 11-05 "stuck on vertical seams, loses all speed" ): no pin + hold till the lip anywhere ( lab pin_look 0, online
 	// sub grid P90 first 253 -> 232, rows 345 -> 322, hang 637 -> 0 ticks, pin catch xy lost 6508 -> 0 )
-	const bool pin_catch_on = GET_VARIABLE( g_variables.m_wall_climb_pin_catch, bool );
+	const bool pin_catch_on = !advanced_on && GET_VARIABLE( g_variables.m_wall_climb_pin_catch, bool );
+	const bool crouch = advanced_on || GET_VARIABLE( g_variables.m_wall_climb_duck, bool );
+	const bool seam_steer = !advanced_on && GET_VARIABLE( g_variables.m_wall_climb_seam_steer, bool );
 	// leave = your raw keys: auto align's fix_air_stucks push off the wall lost the park / wall ( 10-07 replay 5 -> 9 / 21 )
 	c_user_cmd you     = keys;
 	you.m_forward_move  = g_movement.m_user_forward_move_raw;
@@ -537,6 +584,8 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 			eflags |= 1 << 12;
 	};
 	const auto slowed = [ & ]( const c_vector& v ) {
+		if ( advanced_on )
+			return !n_tb::wallstrafe::retains_speed( xy, v.length_2d( ) );
 		if ( !GET_VARIABLE( g_variables.m_wall_climb_prevent_slow, bool ) )
 			return false;
 		const float old_xy = start_vel.length_2d( );
@@ -640,7 +689,7 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 	// catches +20%, 32 +34%. your own along wish = no spot ( you walk on purpose )
 	const auto spot = [ & ]( ) {
 		auto& j          = m_spot;
-		const float reach = static_cast< float >( std::clamp( GET_VARIABLE( g_variables.m_wall_climb_spot_reach, int ), 0, 32 ) );
+		const float reach = advanced_on ? 32.f : static_cast< float >( std::clamp( GET_VARIABLE( g_variables.m_wall_climb_spot_reach, int ), 0, 32 ) );
 		const c_vector t( wall_n.m_y, -wall_n.m_x, 0.f );
 		float rx, ry;
 		world_wish( keys.m_view_point.m_y, g_movement.m_user_forward_move_raw, g_movement.m_user_side_move_raw, rx, ry );
@@ -733,7 +782,7 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 			bool held[ 2 ]  = { };
 			for ( float m = 0.f; m <= 0.032f && score < 0; m = m > 0.f ? m * 2.f : 5e-4f )
 				for ( int pass = 0; pass < 2 && score < 0; ++pass ) {
-					if ( pass && !GET_VARIABLE( g_variables.m_wall_climb_duck, bool ) )
+					if ( pass && !crouch )
 						continue;
 					const bool duck    = pass ? !user_duck : user_duck;
 					const c_user_cmd c = with( wall_yaw, m * F / ( duck ? 0.34f : 1.f ), duck );
@@ -828,7 +877,7 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 	};
 	const auto steer_air = [ & ]( ) {
 		auto& j = m_steer;
-		if ( !j.valid || !GET_VARIABLE( g_variables.m_wall_climb_seam_steer, bool ) || cmd->m_command_number < j.start_cmd + k_steer_delay )
+		if ( !j.valid || !seam_steer || cmd->m_command_number < j.start_cmd + k_steer_delay )
 			return false;
 		if ( !j.decided ) {
 			j.decided = true;
@@ -993,7 +1042,7 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 		} else
 			++s_count[ wc_st_pre ];
 	}
-	if ( !on_ground && GET_VARIABLE( g_variables.m_wall_climb_seam_steer, bool ) && !m_steer.valid && cmd->m_command_number - m_ground_cmd == 1 &&
+	if ( !on_ground && seam_steer && !m_steer.valid && cmd->m_command_number - m_ground_cmd == 1 &&
 	     start_vel.m_z > k_rise_vz && !start_pinned && !you_leave && !far_pin && !frozen && !as_steers && g_prediction.snapshot_slots( ) > k_spot_slot_roll ) {
 		restore( );
 		if ( g_prediction.snapshot_save( k_spot_slot_base ) )
@@ -1011,7 +1060,7 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 	// 125, wallA 127 -> 146, disp585 58 -> 62; noise 81 / 104 / 52 -> 91 / 119 / 54; online 91 / 124 / 59 -> 97 / 142 / 60, stuck 0
 	const auto follow_air = [ & ]( ) {
 		auto& j = m_steer;
-		if ( !j.valid || j.off || !GET_VARIABLE( g_variables.m_wall_climb_seam_steer, bool ) ||
+		if ( !j.valid || j.off || !seam_steer ||
 		     ( cmd->m_command_number >= j.start_cmd + k_steer_delay && !j.commit ) )
 			return false;
 		if ( start_pinned || m_holding || you_leave || as_steers || far_pin || ( ( keys.m_buttons ^ j.buttons ) & in_duck ) ) {
@@ -1074,7 +1123,64 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 		return true;
 	};
 	const bool steered = !on_ground && !frozen && ( steer_air( ) || follow_air( ) );
-	if ( frozen ) {
+	if ( approach ) {
+		m_spot.valid = false;
+		if ( you_leave || ( as_steers && on_ground ) )
+			return;
+		const float inv = 1.f / wall_n.length_2d( );
+		const float nx = wall_n.m_x * inv, ny = wall_n.m_y * inv;
+		float wx, wy;
+		world_wish( you.m_view_point.m_y, you.m_forward_move, you.m_side_move, wx, wy );
+		const float along = start_vel.m_y * nx - start_vel.m_x * ny;
+		const float sign = ( std::fabsf( along ) > 0.01f ? along : wy * nx - wx * ny ) < 0.f ? -1.f : 1.f;
+		const auto state = [ & ]( const c_vector& p, const c_vector& v, bool duck, bool ground ) {
+			const float gap = static_cast< float >( face_gap_d( p, wall_n, wall_tr.m_plane.m_distance, duck ) ) * inv;
+			return advanced::state_t{ gap, -v.m_x * nx - v.m_y * ny, sign * ( v.m_y * nx - v.m_x * ny ), p.m_z, v.m_z,
+			                          duck, ground, local->get_move_type( ) == move_type_walk && ( ground || !pinned( v ) ) };
+		};
+		const auto command = [ & ]( const advanced::move_t& m ) {
+			if ( m.keys )
+				return keys;
+			const float x = -nx * m.into - ny * sign * m.along, y = -ny * m.into + nx * sign * m.along;
+			return with( rad2deg( std::atan2f( y, x ) ), std::min( 450.f, std::hypot( x, y ) ), m.duck );
+		};
+		const float max_speed = local->get_max_speed( );
+		if ( on_ground || !consecutive || ( m_wig_cmd == cmd->m_command_number - 1 && face_d( wall_n, m_wig_n ) < 0.999f ) )
+			m_wall_entry_speed = xy;
+		const auto spacing = []( float p ) { return std::nextafterf( std::fabsf( p ), FLT_MAX ) - std::fabsf( p ); };
+		const float grid = std::max( { 1.9073486e-6f, spacing( origin.m_x ) * std::fabsf( nx ), spacing( origin.m_y ) * std::fabsf( ny ) } );
+		advanced::input_t input{ state( origin, start_vel, start_ducking, on_ground ), ipt, fr_acc, max_speed > 1.f ? max_speed : 250.f,
+		                         grid, m_jump_hop ? m_ground_z - k_low_ledge : -FLT_MAX, user_duck, disp_wall, on_ground, m_wall_entry_speed };
+		if ( !advanced::approach_due( input ) )
+			return;
+		if ( on_ground ) {
+			const float impulse = sv_jump_impulse ? sv_jump_impulse->get_float( ) : 301.993377f;
+			const float gravity = sv_gravity ? sv_gravity->get_float( ) : 800.f;
+			input.min_launch = k_jump_share * ( impulse * std::clamp( 1.f - stamina / 100.f, 0.f, 1.f ) - gravity * ipt );
+		}
+		commit_end = k_commit_sims;
+		const auto selected = advanced::search( input, [ & ]( const advanced::move_t& m, advanced::state_t& q ) {
+			sim_out_t o{ };
+			if ( !sim( command( m ), o ) )
+				return false;
+			q = state( o.m_origin, o.m_vel, ( o.m_flags & fl_ducking ) != 0, ( o.m_flags & fl_onground ) != 0 );
+			return true;
+		} );
+		if ( selected.valid && !on_ground && ( !as_steers || selected.landed ) )
+			m_active_cmd = cmd->m_command_number;
+		if ( selected.valid && !selected.move.keys ) {
+			send( command( selected.move ) );
+			landed = selected.landed;
+			free_sent = !landed;
+			if ( landed ) {
+				catch_kind = selected.move.duck == user_duck ? 1 : 2;
+				++s_count[ wc_land ];
+				s_count[ wc_flip ] += catch_kind == 2;
+			}
+			branch = landed ? "advanced_land" : "advanced_align";
+		} else
+			branch = "advanced_keys";
+	} else if ( frozen ) {
 		s_count[ wc_follow_off ] += m_steer.valid && !m_steer.off;
 		m_steer.off = true;
 		// unfreeze: your wish rarely points out ( W into the wall pushed you in ), so directions nearest it first, 30 then full wish ( a fall
@@ -1170,7 +1276,7 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 		} else if ( !held && !far_pin ) {
 			const float F  = k_hull_step / ( ipt * airaccel * ipt * friction );
 			// crouch catches off = no crouch pops in demos: other stance never sent ( lab P61 vs P57: rows -30% )
-			bool live[ 2 ] = { true, GET_VARIABLE( g_variables.m_wall_climb_duck, bool ) };
+			bool live[ 2 ] = { true, crouch };
 			float best_d   = FLT_MAX, best_xy = 0.f;
 			c_user_cmd best_c{ };
 			bool have_park = false, best_snag = false;
@@ -1233,7 +1339,7 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 						const bool cd = ( c.m_buttons & in_duck ) != 0;
 						bool hd = cd, lands = hold_lands( with( wall_yaw, 0.f, cd ) );
 						// lab P71: a zero hold in the other stance that lands counts too ( first +1.3%, rows +1% ), the hold follows in it
-						if ( !lands && GET_VARIABLE( g_variables.m_wall_climb_duck, bool ) && sim( c, last ) && pinned( last.m_vel ) ) {
+						if ( !lands && crouch && sim( c, last ) && pinned( last.m_vel ) ) {
 							hd    = !cd;
 							lands = hold_lands( with( wall_yaw, 0.f, hd ) );
 							s_count[ wc_pin_flip ] += lands;
@@ -1445,7 +1551,7 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 					branch = "keys_rob";
 			}
 		}
-	} else if ( on_ground ) {
+	} else if ( on_ground && ( !advanced_on || xy < 5.f || m_spot.valid ) ) {
 		m_holding = false;
 		branch    = "ground";
 		sim_out_t out{ };
@@ -1491,7 +1597,7 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 		// steer job off the jump tick: the ground tick has the clock spare, the job starts on the predicted first air START and gets one more
 		// slice before the steer ( lab FL_SJUMP 150 )
 		sim_out_t air{ };
-		if ( ( cmd->m_buttons & in_jump ) && GET_VARIABLE( g_variables.m_wall_climb_seam_steer, bool ) && !you_leave &&
+		if ( ( cmd->m_buttons & in_jump ) && seam_steer && !you_leave &&
 		     g_prediction.snapshot_slots( ) > k_spot_slot_roll && sim( *cmd, air ) && !( air.m_flags & fl_onground ) && air.m_vel.m_z > k_rise_vz &&
 		     !pinned( air.m_vel ) && g_prediction.snapshot_save( k_spot_slot_base ) ) {
 			m_spot.valid = false; /* its base slot is the job's now */
@@ -1504,7 +1610,7 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 	// visualize: tick 1 = what goes out ( air stuck's cmd when it keeps the steering ), then wc's hold on a catch ( what every catch is
 	// proven with ), else that cmd again. extra sims only with the option on, off the clock
 	const long long us = budget.used_us( );
-	if ( GET_VARIABLE( g_variables.m_wall_climb_visualize, bool ) ) {
+	if ( !advanced_on && GET_VARIABLE( g_variables.m_wall_climb_visualize, bool ) ) {
 		m_viz        = { };
 		m_viz.valid  = true;
 		m_viz.ground = on_ground;

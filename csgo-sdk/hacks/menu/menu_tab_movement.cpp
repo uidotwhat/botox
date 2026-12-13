@@ -895,6 +895,9 @@ void n_menu::impl_t::tab_movement( )
 					[ & ]( ) {
 						ImGui::Label( "wall climb keybind" );
 						ImGui::Keybind( "wall climb key", &GET_VARIABLE( g_variables.m_wall_climb_key, key_bind_t ) );
+						ImGui::Checkbox( "advanced##wcadvanced", &GET_VARIABLE( g_variables.m_wall_climb_advanced, bool ) );
+						if ( GET_VARIABLE( g_variables.m_wall_climb_advanced, bool ) )
+							return;
 						ImGui::Checkbox( "prevent slow", &GET_VARIABLE( g_variables.m_wall_climb_prevent_slow, bool ) );
 						ImGui::Checkbox( "crouch catches", &GET_VARIABLE( g_variables.m_wall_climb_duck, bool ) );
 						ImGui::Checkbox( "pin catch ( stops on seams )", &GET_VARIABLE( g_variables.m_wall_climb_pin_catch, bool ) );
