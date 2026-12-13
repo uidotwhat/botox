@@ -125,11 +125,14 @@ bool guards( )
 			if ( count == 3 )
 				q.z = 0;
 			if ( count == 4 )
-				q.along = 340;
+				q.along = 348;
 			return count <= 4;
 		},
 		none );
-	if ( !pick.landed || pick.end.along != 340 || pick.probes != 4 )
+	if ( !pick.landed || pick.end.along != 348 || pick.probes != 4 )
+		return false;
+	pick.end.along = 340;
+	if ( can_land( in, pick.end ) )
 		return false;
 	if ( search( in, none, none ).valid )
 		return false;
@@ -183,7 +186,47 @@ bool guards( )
 		q.vz = m.into == launch_relief ? 280.f : -6.25f;
 		return true;
 	}, none );
-	return repeat.valid && repeat.probes == 1 && repeat.move.into == launch_relief;
+	if ( !repeat.valid || repeat.probes != 1 || repeat.move.into != launch_relief )
+		return false;
+	auto unpin = search( in, [ & ]( move_t m, state_t& q ) {
+		q = in.start;
+		q.ground = false;
+		q.vz = m.into <= -8.f ? 280.f : -6.25f;
+		return true;
+	}, none );
+	return unpin.valid && unpin.move.into == -8.f;
+}
+
+bool aligned_input( )
+{
+	input_t in{ { .03f, 0, 0, 28, -128, false, false, true }, 1.f / 64, 12.f / 64, .00012f, 20, false, true, false };
+	in.align = in.free_move = true;
+	in.target_side = .125f;
+	in.target_gap = .002f;
+	in.user_into = 450.f;
+	auto early = in;
+	early.start.along = 16.f;
+	early.target_side = .6f;
+	auto stopped = in.start;
+	stopped.ground = true;
+	if ( can_land( early, stopped ) )
+		return false;
+	early.target_side = .02f;
+	if ( !can_land( early, stopped ) )
+		return false;
+	for ( float side : { 0.f, 8.f, -450.f, 450.f } ) {
+		in.user_along = side;
+		const auto r = search( in, [ & ]( move_t m, state_t& q ) {
+			q = in.start;
+			q.ground = m.keys || m.side > 0;
+			return true;
+		}, []( move_t, state_t& ) { return false; } );
+		if ( !r.landed || r.move.keys != ( std::fabs( side ) > 10.f ) )
+			return false;
+	}
+	in.user_into = -450.f;
+	in.user_along = 0.f;
+	return manual_steer( in );
 }
 
 bool free_and_head_contacts( )
@@ -318,6 +361,9 @@ bool scan_cost( bool empty )
 
 bool scan_guards( )
 {
+	using n_wall_climb::scan::floor_hit;
+	if ( !floor_hit( -3.5f, .7f ) || !floor_hit( 2.f, 1.f ) || floor_hit( -4.f, 1.f ) || floor_hit( 0.f, .6f ) )
+		return false;
 	using namespace n_wall_climb::scan;
 	lane_t lane;
 	const auto clear = []( float depth ) { return 100.f - depth; };
@@ -400,6 +446,10 @@ bool learning( const std::filesystem::path& dir )
 	store_t db;
 	const point_t p{ { 10, 4, 29 }, { 10, 5, 28 }, { 1, 0, 0 }, { .001234567f, true } };
 	pending_t pending{ 42, p };
+	if ( pending.launched( 43, true, p.start, 280 ) || pending.launched( 43, false, p.land, 280 ) ||
+	     pending.launched( 44, false, p.start, 280 ) || pending.launched( 43, false, p.start, -6.25f ) ||
+	     !pending.launched( 43, false, p.start, 280 ) )
+		return false;
 	if ( pending.confirmed( 42, true, p.land ) || pending.confirmed( 43, false, p.land ) || pending.confirmed( 44, true, p.land ) ||
 	     pending.confirmed( 43, true, { 10, 5, 0 } ) || !pending.confirmed( 43, true, p.land ) )
 		return false;
@@ -415,6 +465,8 @@ bool learning( const std::filesystem::path& dir )
 	db.remember( corner );
 	auto high  = p;
 	high.plane = -6.25f;
+	high.source = source_t::live;
+	high.move.side = -.125f;
 	high.land.z += 8.f;
 	high.start.z += 8.f;
 	db.remember( high );
@@ -423,9 +475,16 @@ bool learning( const std::filesystem::path& dir )
 	std::ofstream( dir / "wallclimb/wc_de_mirage.txt", std::ios::app ) << "invalid\n10 4 29 10 5 28 1 0 0 451 0 0\n";
 	store_t reload;
 	reload.select( dir, "de_mirage" );
+	reload.check_support( []( auto, auto ) { return true; } );
+	if ( reload.nearest( p.land ) || reload.vertical_target( p.start, p.normal, 20 ) )
+		return false;
+	reload.check_support( []( auto, auto ) { return false; } );
 	const auto* hit  = reload.nearest( p.start, &p.normal );
 	const auto* turn = reload.nearest( p.start, &corner.normal );
 	const auto* up   = reload.nearest( high.start, &p.normal );
+	if ( !up || up->move.side != high.move.side || reload.vertical_target( p.start, p.normal, 20 ) != up ||
+	     reload.vertical_target( p.start, p.normal, high.land.z ) )
+		return false;
 	if ( !up || !hit || up->marker( ).x != -6.25f || hit->marker( ).x != -6.f || reload.remember( p, false ) )
 		return false;
 	if ( reload.entries( ).size( ) != 3 || !hit || !turn || !up || hit->move.into != p.move.into || !hit->move.duck || turn->normal.y != -1 ||
@@ -526,6 +585,7 @@ bool moving_contacts( const std::filesystem::path& dir )
 int main( )
 {
 	bool ok = guards( );
+	ok &= aligned_input( );
 	ok &= free_and_head_contacts( );
 	ok &= regions( );
 	ok &= scan_guards( );

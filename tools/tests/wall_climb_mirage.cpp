@@ -56,7 +56,8 @@ int main( int argc, char** argv )
 			const auto input = scan::approach_input( { start.x, start.y, start.z }, { vx, vy, start.vz },
 				{ nx / length, ny / length, 0 }, { nx, ny, nz }, plane, duck ? 54.f : 72.f,
 				scan::stance_lift( duck != flip, duck ), 1.f / 64, -6.25f, air * friction / 64 );
-			std::cout << press( input.start, .5f * grid, duck, input ) << '\n';
+			const float gap = scan::sample_gap( grid, disp, start.along, duck, flip, false );
+			std::cout << press( input.start, gap, duck, input ) << '\n';
 			continue;
 		}
 		if ( mode == "--validate" ) {
@@ -68,7 +69,21 @@ int main( int argc, char** argv )
 			               ( !start.along || start.along * land.along > 0 ) ) << '\n';
 			continue;
 		}
-		input_t in{ start, 1.f / 64, air * friction / 64, grid, start.z - 20, start.duck, bool( disp ), false };
+		input_t in{ start, 1.f / 64, air * friction / 64, grid, -std::numeric_limits<float>::max( ), start.duck, bool( disp ), start.ground };
+		in.slope = std::min( std::fabs( nx ), std::fabs( ny ) ) / length;
+		in.relaunch = start.ground;
+		if ( mode == "--steer" || mode == "--align-steer" ) {
+			in.free_move = true;
+			in.user_into = 450.f;
+		}
+		if ( ( mode == "--align" || mode == "--align-steer" ) && !start.ground ) {
+			float tx, ty;
+			if ( !( std::cin >> tx >> ty ) )
+				return 2;
+			in.align = true;
+			in.target_side = ( nx * ( ty - start.y ) - ny * ( tx - start.x ) ) / length;
+			in.target_gap = start.gap + ( nx * ( tx - start.x ) + ny * ( ty - start.y ) ) / length;
+		}
 		if ( mode == "--free" ) {
 			const state_t keys[] = { read( ), read( ) };
 			in.free_move = true;
@@ -113,7 +128,9 @@ int main( int argc, char** argv )
 			second = result.next;
 			chain = result.setup;
 		}
-		std::cout << ( need ? "probe" : result.landed || result.setup ? "verify" : "miss" )
-		          << ' ' << first.into << ' ' << first.duck << ' ' << chain << ' ' << second.into << ' ' << second.duck << '\n';
+		const auto fwd = [ & ]( move_t m ) { return m.keys ? in.user_into : m.into; };
+		std::cout << ( need ? "probe" : result.landed || result.setup ? "verify" : !result.valid ? "miss" : start.ground ? "launch" : "advance" )
+		          << ' ' << fwd( first ) << ' ' << first.duck << ' ' << chain << ' ' << fwd( second ) << ' ' << second.duck
+		          << ' ' << first.side << ' ' << second.side << '\n';
 	}
 }

@@ -599,6 +599,21 @@ static int pf_spot( pf_ctx_t& c, const c_vector& col, float z, pf_spot_t& sp )
 	return pf_void( sp.o ) ? pf_void_start : pf_held;
 }
 
+bool n_wall_climb::scan::broad_support( pos_t land, pos_t normal )
+{
+	n_tb::c_trace_filter_tb_world_props filter( g_ctx.m_local );
+	const c_vector axis = c_vector( normal.x, normal.y, 0.f ).normalized( );
+	for ( float dist : { 1.f, 3.f } ) {
+		const auto at = c_vector( land.x, land.y, land.z ) + axis * dist;
+		trace_t tr{};
+		ray_t ray( at + c_vector( 0, 0, 3 ), at - c_vector( 0, 0, 4 ), c_vector( -16, -16, 0 ), c_vector( 16, 16, 4 ) );
+		g_interfaces.m_engine_trace->trace_ray( ray, mask_playersolid, &filter, &tr );
+		if ( !tr.m_start_solid && !tr.m_all_solid && tr.m_fraction < 1.f && floor_hit( tr.m_end.m_z - land.z, tr.m_plane.m_normal.m_z ) )
+			return true;
+	}
+	return false;
+}
+
 // Sample the chosen face with both hulls. A thin support must actually
 // ground an airborne player and allow a fresh jump on the following tick.
 void n_wall_climb::scan::advance( const c_user_cmd& live, region_t& region, database::store_t& store )
@@ -716,9 +731,7 @@ void n_wall_climb::scan::advance( const c_user_cmd& live, region_t& region, data
 			++stats.outside;
 			return false;
 		}
-		trace_t floor{};
-		if ( down( v( point.land ) + axis * k_pf_pj_floor + c_vector( 0.f, 0.f, .75f ), floor ) &&
-		     std::fabs( floor.m_end.m_z - point.land.z ) < .5f ) {
+		if ( broad_support( point.land, point.normal ) ) {
 			++stats.floors;
 			return false;
 		}
@@ -855,7 +868,7 @@ void n_wall_climb::scan::advance( const c_user_cmd& live, region_t& region, data
 				const auto& n = face_point.normal;
 				const auto spacing = []( float x ) { return std::nextafter( std::fabs( x ), FLT_MAX ) - std::fabs( x ); };
 				const float grid = std::max( { 1.9073486e-6f, spacing( at.m_x ) * std::fabs( n.x ), spacing( at.m_y ) * std::fabs( n.y ) } );
-				return predict( v( cell ), duck, speed, flip, .5f * grid, face_point, fall, stop );
+				return predict( v( cell ), duck, speed, flip, sample_gap( grid, displacement, speed, duck, flip, stop ), face_point, fall, stop );
 			} );
 		}
 	};

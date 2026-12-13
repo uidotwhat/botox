@@ -7,6 +7,14 @@ namespace n_wall_climb::scan
 {
 	using database::pos_t;
 
+	// Source can flag ground up to two units above a sloping floor.
+	// Shift the full footprint away from the seam before checking it.
+	inline bool floor_hit( float dz, float normal_z )
+	{
+		return normal_z >= .7f && dz >= -3.5f && dz <= 2.f;
+	}
+	bool broad_support( pos_t land, pos_t normal );
+
 	inline float stance_lift( bool from_duck, bool to_duck )
 	{
 		return from_duck == to_duck ? 0.f : to_duck ? 9.f : -9.f;
@@ -59,9 +67,16 @@ namespace n_wall_climb::scan
 			return true;
 		if ( !displacement )
 			return attempt( true, true, 224.f * sign, 148.f ) || attempt( true, true, -224.f * sign, 148.f );
-		return attempt( true, true, -run, 148.f ) || attempt( true, true, 64.f * sign, -64.f ) ||
+		// Slow vertical catches can be just four float steps off the face.
+		return attempt( false, false, 0.f, 128.f ) || attempt( false, false, 0.f, -64.f ) ||
+		       attempt( true, true, -run, 148.f ) || attempt( true, true, 64.f * sign, -64.f ) ||
 		       attempt( true, true, 8.f * sign, 96.f ) || attempt( true, true, 0.f, -64.f ) ||
 		       attempt( false, true, -8.f * sign, 128.f ) || attempt( true, false, -run, 148.f );
+	}
+
+	inline float sample_gap( float grid, bool displacement, float along, bool duck, bool flip, bool stop )
+	{
+		return grid * ( displacement && !along && !duck && !flip && !stop ? 4.f : .5f );
 	}
 
 	// The ray can see a recessed triangle with another face touching the

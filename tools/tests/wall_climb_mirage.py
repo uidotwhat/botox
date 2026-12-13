@@ -1,7 +1,7 @@
 """Run from the repo root after setup_mirage_lab.ps1. See wall_climb_mirage.md."""
 import argparse
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import hashlib
 import math
 import os
@@ -158,20 +158,21 @@ def score(lab, verified, counts, origin):
     examples = []
     rays = []
     for case, land, _ in verified:
-        # Match the finder's broad floor rejection, one unit off the wall.
-        outside = shift(land.o, case.plane, 1)
-        rays.append((shift(outside, (0, 0), 0, .75), shift(outside, (0, 0), 0, -1.5),
-                     bool(land.flags & FL_DUCKING)))
+        for distance in (1, 3):
+            outside = shift(land.o, case.plane, distance)
+            rays.append((shift(outside, (0, 0), 0, 3), shift(outside, (0, 0), 0, -4),
+                         bool(land.flags & FL_DUCKING)))
     if rays:
-        for (case, land, head), hit in zip(verified, lab.trace(rays), strict=True):
-            frac, end, normal, solid = hit
-            if solid or (frac < 1 and normal[2] >= .7 and abs(end[2] - land.o[2]) < .5):
+        hits = lab.trace(rays)
+        for i, (case, land, head) in enumerate(verified):
+            if any(solid or (frac < 1 and normal[2] >= .7 and -3.5 <= end[2] - land.o[2] <= 2)
+                   for frac, end, normal, solid in hits[2*i:2*i+2]):
                 counts["floor_or_blocked"] += 1
                 continue
             counts["jump"] += 1
             if head:
                 counts["after_stopped_rise"] += 1
-            counts[f"speed{abs(case.speed)}"] += 1
+            counts["running" if abs(case.speed) >= 200 else "slow"] += 1
             examples.append(land.o)
     examples.sort(key=lambda p: math.dist(p, origin))
     print(dict(counts), "nearest landings", examples[:3], flush=True)
@@ -257,54 +258,171 @@ def finder(lab, inputs, driver, origin, relief):
     score(lab, verified, counts, origin)
 
 
-def report(lab, inputs, budget, driver, origin, relief):
+# Live planes and seam heights from the three December reports.
+POINTS = [(-1456.03, -2039.48, -190.67), (-155.44, -539, -160.85), (-550.22, -540.24, -204.44)]
+PLANES = [(-1., 0., 1440.00146), (.0277670678, -.999614418, 518.0224), (-.020824166, -.999783158, 535.213806)]
+
+
+def window(lab, site, count=500):
+    import random
+    rng = random.Random(4763)
+    nx, ny, plane = PLANES[site]
+    tangent = (-ny, nx)
+    span = 28 if site else 8
+    targets = [shift(POINTS[site], tangent, rng.uniform(-span, span)) for _ in range(count)]
+    hits = lab.trace([(shift(p, (nx, ny), 5), shift(p, (nx, ny), -6), False) for p in targets])
+    for i, (p, (frac, end, n, solid)) in enumerate(zip(targets, hits, strict=True)):
+        if solid or frac >= 1 or dot(n, (nx, ny)) < .95:
+            raise ValueError((p, end))
+        speed = (-1 if i % 2 else 1) * (250 + i % 31) if site else 0
+        vz = rng.uniform(-290, -85) if site else rng.uniform(45, 140)
+        z = (-175.5 if site else -213.5) + rng.uniform(-.45, .45)
+        o = shift(p, tangent, -2 * speed / 64, z - p[2] - 2 * vz / 64)
+        if not site:
+            plane = -end[0] - 16 - .03125
+        gap = rng.uniform(.0015, .0035) if i % 4 < 2 else rng.uniform(.028, .036)
+        seed = shift(o, (nx, ny), plane + 16 * (abs(nx) + abs(ny)) + gap - dot(o, (nx, ny)))
+        yaw = math.degrees(math.atan2(-ny, -nx))
+        vel = (speed * tangent[0], speed * tangent[1], vz + 12.5)
+        yield Case(Job("", seed, vel, [Cmd(yaw=yaw)]), (nx, ny, 0., plane, 12, int(not site)), yaw, speed)
+
+
+def ground_profile(lab, site, count=500):
+    """Measure natural jump arcs, including the bot's own speed limit."""
+    nx, ny, _ = PLANES[site]
+    n, tangent = (nx, ny), (-ny, nx)
+    span = 8 if not site else 28
+    bases = [shift(shift(POINTS[site], n, 2), tangent, span * (2 * i / (count - 1) - 1))
+             for i in range(count)]
+    floors = lab.trace([(p, shift(p, n, 0, -160), False) for p in bases])
+    jobs = []
+    yaw = math.degrees(math.atan2(-ny, -nx))
+    for i, (frac, end, normal, solid) in enumerate(floors):
+        if solid or frac >= 1 or normal[2] < .7:
+            continue
+        speed = (-1 if i % 2 else 1) * (250 + i % 31) if site else 0
+        vel = (tangent[0] * speed, tangent[1] * speed, 0)
+        cmds = [Cmd(yaw=yaw), Cmd(40, buttons=IN_JUMP, yaw=yaw), Cmd(yaw=yaw)]
+        jobs.append(Job("", shift(end, n, 0, .2), vel, cmds, ticks=52))
+    heights, speeds = [], []
+    for states in play(lab, jobs):
+        if states[0].on_ground and states[1].vz > 100:
+            heights.append(max(s.o[2] for s in states))
+            speeds.append(abs(dot(states[1].v, tangent)))
+    seam = -175.5 if site else -213.5
+    print(POINTS[site], "starts", count, "jumped", len(heights),
+          "reached seam height", sum(z >= seam for z in heights),
+          "max takeoff along", max(speeds, default=None), "max apex", max(heights, default=None), flush=True)
+
+
+def runup(lab, site, count=500):
+    nx, ny, plane = PLANES[site]
+    n, tangent = (nx, ny), (-ny, nx)
+    span = 8 if site else .35
+    bases = [shift(shift(POINTS[site], n, 1), tangent, span * (2 * i / (count - 1) - 1))
+             for i in range(count)]
+    floors = lab.trace([(p, shift(p, n, 0, -160), False) for p in bases])
+    yaw = math.degrees(math.atan2(-ny, -nx))
+    for i, (frac, end, normal, solid) in enumerate(floors):
+        if solid or frac >= 1 or normal[2] < .7:
+            raise ValueError((bases[i], end))
+        speed = (-1 if i % 2 else 1) * (250 + i % 31) if site else 0
+        cmds = [Cmd(yaw=yaw), Cmd(40, buttons=IN_JUMP, yaw=yaw)] + [Cmd(yaw=yaw)] * (8 if site else 32)
+        # Reset duck speed on every prefix replay to avoid inheriting another bot's transition.
+        vel = (tangent[0] * speed, tangent[1] * speed, 0)
+        job = Job("", shift(end, n, 0, .2), vel, cmds, ticks=len(cmds), duck_speed=8)
+        yield Case(job, (nx, ny, 0., plane if site else 1439.99866, 12, int(not site)), yaw, 240 if site else 0)
+
+
+def ticket(count=500):
+    # Seven air ticks to line up from the reported Y with the logged landing.
+    import random
+    rng = random.Random(4763)
+    for i in range(count):
+        vz = rng.uniform(-180, -105)
+        z = -213.5 + rng.uniform(-.45, .45)
+        ticks = 8
+        start = z - (vz + 12.5 * (ticks - 2) / 2) * ticks / 64
+        seed = (-1456 - rng.uniform(.0025, .033), POINTS[0][1] + rng.uniform(-.35, .35), start)
+        job = Job("", seed, (0, 0, vz + 12.5 * (ticks - 1)), [Cmd()])
+        yield Case(job, (-1, 0, 0, 1439.99866, 12, 1), 0, 0)
+
+
+def report(lab, inputs, budget, driver, origin, relief, steer=False, target=None, steps=1):
     counts = Counter(seeds=len(inputs))
     active = []
-    for case, (s,) in zip(inputs, play(lab, [c.job for c in inputs])):
-        if s.stuck or s.on_ground or s.movetype != 2 or abs(s.vz - case.job.velocity[2] + 12.5) > 5:
+    for case, states in zip(inputs, play(lab, [c.job for c in inputs]), strict=True):
+        s = states[-1]
+        if s.stuck or s.on_ground or s.movetype != 2:
+            continue
+        if len(states) == 1 and abs(s.vz - case.job.velocity[2] + 12.5) > 5:
+            continue
+        if len(states) > 1 and (not states[0].on_ground or states[1].vz <= 100):
             continue
         case.history.append(s)
         active.append(case)
     counts["airborne"] = len(active)
     verified = []
+    mode = "--align-steer" if target and steer else "--align" if target else "--steer" if steer else ""
     while active:
         lines = []
         for c in active:
             line = [*c.plane, budget, len(c.history) - 1]
-            for s in c.history:
+            for i, s in enumerate(c.history):
                 walk = int(s.movetype == 2)
                 if walk and s.xy == 0 and s.vz == -6.25 and not s.on_ground:
                     walk = 2
                 line.extend((*s.o, *s.v, s.flags, int(walk)))
+                if target and not i and not s.on_ground:
+                    line.extend(target)
             lines.append(" ".join(map(str, line)))
-        replies = subprocess.run([driver], input="\n".join(lines) + "\n", text=True,
-                                 capture_output=True, check=True).stdout.splitlines()
+        replies = drive(driver, mode, lines)
         jobs, requests = [], []
         for case, reply in zip(active, replies, strict=True):
-            op, fwd, duck, chain, fwd2, duck2 = reply.split()
-            if op == "miss":
+            op, fwd, duck, chain, fwd2, duck2, side, side2 = reply.split()
+            if op == "miss" or (op == "advance" and len(case.job.cmds) >= steps):
                 counts["miss"] += 1
                 continue
-            cmds = [*case.job.cmds, Cmd(float(fwd), 0, int(duck) * IN_DUCK, case.yaw)]
+            launching = case.history[0].on_ground
+            buttons = int(duck) * IN_DUCK | (IN_JUMP if launching else 0)
+            cmds = [*case.job.cmds, Cmd(float(fwd), float(side), buttons, case.yaw)]
             if int(chain):
-                cmds.append(Cmd(float(fwd2), 0, int(duck2) * IN_DUCK, case.yaw))
-            if op == "verify":
-                cmds.append(Cmd(relief, buttons=cmds[-1].buttons | IN_JUMP, yaw=case.yaw))
-            jobs.append(Job("", case.job.origin, case.job.velocity, cmds, ticks=len(cmds)))
+                cmds.append(Cmd(float(fwd2), float(side2), int(duck2) * IN_DUCK, case.yaw))
+            if op == "verify" and relief == 0:
+                cmds.append(Cmd(buttons=cmds[-1].buttons | IN_JUMP, yaw=case.yaw))
+            jobs.append(replace(case.job, cmds=cmds, ticks=len(cmds)))
             requests.append((case, op))
         active = []
         if not jobs:
             break
-        for (case, op), states in zip(requests, play(lab, jobs)):
+        for (case, op), job, states in zip(requests, jobs, play(lab, jobs), strict=True):
             if op == "probe":
                 case.history.append(states[-1])
                 active.append(case)
                 continue
+            if op == "advance":
+                case.history = [states[-1]]
+                case.job = job
+                active.append(case)
+                continue
+            if op == "verify":
+                counts["selected"] += 1
+                if relief != 0:
+                    if states[-1].on_ground and states[-1].movetype == 2:
+                        case.history = [states[-1]]
+                        case.job = job
+                        active.append(case)
+                    else:
+                        counts["failed_replay"] += 1
+                    continue
             land, launch = states[-2:]
-            counts["selected"] += 1
             if (not land.on_ground or land.movetype != 2 or launch.on_ground or
                     launch.movetype != 2 or launch.vz <= 100 or launch.o[2] <= land.o[2]):
                 counts["failed_replay"] += 1
+                continue
+            tangent = (-case.plane[1], case.plane[0])
+            if abs(case.speed) >= 200 and any(dot(s.v, tangent) / case.speed < .99 for s in (land, launch)):
+                counts["lost_speed"] += 1
                 continue
             head = len(states) == 4 and states[0].vz > 18.75 and abs(states[1].vz + 6.25) < .1
             verified.append((case, land, head))
@@ -318,6 +436,13 @@ def main():
     mode.add_argument("--finder", action="store_true")
     mode.add_argument("--stops", action="store_true")
     mode.add_argument("--free", action="store_true")
+    mode.add_argument("--passes", action="store_true")
+    mode.add_argument("--ticket", action="store_true")
+    mode.add_argument("--ground-profile", action="store_true")
+    mode.add_argument("--runup", type=int, choices=[0, 1, 2])
+    parser.add_argument("--count", type=int, default=500, help="starts per site for --runup")
+    parser.add_argument("--steps", type=int, choices=range(1, 13), default=1)
+    parser.add_argument("--steer", action="store_true")
     parser.add_argument("--neutral", action="store_true")
     parser.add_argument("--sites", nargs="+", choices=list(SITES), default=list(SITES))
     parser.add_argument("--budget", type=int, choices=[10, 12, 64], default=12)
@@ -339,6 +464,26 @@ def main():
         lab.cvar(f"host_timescale {lab.timescale:g}")
         lab.cvar("sv_airaccelerate 12")
         lab.cvar("sv_gravity 800")
+        if args.runup is not None:
+            i = args.runup
+            if args.count < 2:
+                parser.error("--runup requires at least two starts")
+            report(lab, list(runup(lab, i, args.count)), args.budget, args.driver, POINTS[i], relief, args.steer,
+                   None if i else (-1456.001953125, -2040.73877), 15 if i else 42)
+            return
+        if args.ground_profile:
+            for site in range(len(POINTS)):
+                ground_profile(lab, site)
+            return
+        if args.ticket:
+            report(lab, list(ticket()), args.budget, args.driver, POINTS[0], relief, args.steer,
+                   (-1456.001953125, -2040.73877), 8)
+            return
+        if args.passes:
+            for i, origin in enumerate(POINTS):
+                print(origin, flush=True)
+                report(lab, list(window(lab, i)), args.budget, args.driver, origin, relief, args.steer, steps=args.steps)
+            return
         for site in args.sites:
             origin, direction, _ = SITES[site]
             print(site, origin, flush=True)
@@ -357,7 +502,7 @@ def main():
                 elif args.finder:
                     finder(lab, inputs, args.driver, origin, relief)
                 else:
-                    report(lab, inputs, args.budget, args.driver, origin, relief)
+                    report(lab, inputs, args.budget, args.driver, origin, relief, args.steer)
 
 
 if __name__ == "__main__":

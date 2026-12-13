@@ -51,6 +51,7 @@ namespace n_wall_climb
 		// A predicted second tick is only a hint. Recheck it from the live start.
 		int m_setup_cmd = -1;
 		float m_setup_into = 0.f;
+		float m_setup_side = 0.f;
 		bool m_setup_duck = false;
 		c_vector m_setup_normal{ };
 		bool m_jump_hop   = true; /* jump key on its ground tick or a rise past k_jump_vz: false = walked / slid off, the low ledge rule is off ( fall grab ) */

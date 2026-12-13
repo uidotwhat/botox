@@ -11,6 +11,12 @@ python -u tools/tests/wall_climb_mirage.py --dense
 python -u tools/tests/wall_climb_mirage.py --dense --finder
 python -u tools/tests/wall_climb_mirage.py --stops
 python -u tools/tests/wall_climb_mirage.py --free
+python -u tools/tests/wall_climb_mirage.py --passes --steer
+python -u tools/tests/wall_climb_mirage.py --ticket --steer
+python -u tools/tests/wall_climb_mirage.py --ground-profile
+python -u tools/tests/wall_climb_mirage.py --runup 0 --budget 10 --steer
+python -u tools/tests/wall_climb_mirage.py --runup 1 --budget 10 --steer --count 100
+python -u tools/tests/wall_climb_mirage.py --runup 2 --budget 10 --steer --count 100
 ```
 
 Use `-Update` on setup to validate the SteamCMD installation. The setup creates hard links to three SteamCMD runtime DLLs next to srcds.exe for Windows launcher compatibility. Recompile the adapter after changing the movement headers. Keep port 27039 free and leave `SWEET_LAB_SERVER` unset for the default installation. The test starts a loopback server and shuts it down on exit. The kit leaves job files in `build/mirage-lab/server/csgo/addons/sourcemod/data/sweet_lab`.
@@ -33,11 +39,31 @@ Use `--sites B` to focus on the angled wall. A- is a separate control from the r
 - `--stops` tries a rising contact followed by crouch and jump. A vertical stop can also be a wall pin. The count alone cannot identify a ceiling impact.
 - `--free` tests six WASD directions from rest in both stances. The adapter rejects any search probe that replaces the keys with a wall press. The server reports actual sideways and outward movement.
 
-The report counts successful **trials**. Several approaches can reach the same point. A jump requires ground contact, then an airborne walking state with increasing height and vertical speed above 100. A hull trace one unit off the wall filters ordinary floors. The runner skips solid starts. A miss means the sampled sequence failed.
+The report counts successful **trials**. Several approaches can reach the same point. A jump requires ground contact, then an airborne walking state with increasing height and vertical speed above 100. The lab rejects blocked hull traces or walkable support between 3.5 units below and 2 units above the feet at offsets of 1 and 3 units away from the face. The client uses a short foot hull at those offsets so overhead trim does not count as a floor.
 
-The server supplies movement physics. The adapter supplies the selected wall, starting states and launch command. Client input hooks, saved database alignment, the full rectangular sweep, network correction and continuous chains of climbs still require in-game testing.
+The server supplies movement physics. The adapter supplies the selected plane and, for the aligned Ticket tests, the saved landing. Advanced asks the search for the launch command after the server replays the landing. The client still needs in-game testing for wall selection, database lookup, command order, network correction, the full rectangular sweep and continuous chains of climbs.
 
-## Local results
+## December regression tests
+
+The three site indices correspond to Ticket at `(-1456.03, -2039.48, -190.67)` and the two angled walls near `(-155.44, -539.00, -160.85)` and `(-550.22, -540.24, -204.44)`. The seam heights come from recorded landings. The reference origins locate each area.
+
+- `--passes` samples 500 deterministic airborne starts per site. It varies the location along the wall by up to 8 units at Ticket or 28 units on the angled walls. Ticket is rising near Z −213.5 without a saved target. The two running passes descend near Z −175.5 at speeds of 250 to 280 units/s in both directions. Each running success must retain at least 99% of the requested along-wall speed at landing and takeoff. Use `--steps` to allow extra approach ticks.
+- `--steer` holds forward into the face during search. The normal mode has neutral keys. The separate `--free` test exercises sideways and outward key input.
+- `--ticket` gives the approach seven airborne ticks, starting within 0.35 units of the reported Y. It supplies the recorded landing at X −1456.001953125 and Y −2040.73877. Both normal and forward-held runs completed 500/500 during alignment testing. The live client needs the database enabled and a usable point on that face.
+- `--ground-profile` measures 500 natural jump arcs per site. The bots came off the ground at up to 240 units/s along the angled walls. All 500 jumps at Ticket and the first angled wall reached the recorded height. At the second angled wall the highest apex was −202.87, below the −175.5 catch. Reaching that catch from the sampled ground requires more height.
+- `--runup` starts with a ground tick, a jump with 40 units of inward input and a coast. The controller starts on the last part of the approach, after 32 coast ticks at Ticket or 8 ticks on the angled walls. It uses a fixed initial duck speed so repeated trials do not inherit another bot's crouch transition. The running speed check uses 240 units/s for this test.
+
+The 500-start running tests used the same deterministic seeds before and after the change. The earlier search completed 66 jumps at the first angled wall and 94 at the second. The new search reached 221 and 296, including the speed check. Increasing the search to 64 probes produced the same totals. Larger changes to sideways speed and wider starting gaps did not close the gap to 500. The earlier 80/80 result below measured launches after selection.
+
+The 100-start ground approaches completed 7 jumps at the first angled wall with at least 99% of the 240-unit takeoff speed. Ten additional jumps lost too much speed. The second wall had no successful ground approach. These short approaches test a fixed launch and coast. The player can move dozens of units along the face before reaching a catch height.
+
+The local floor audit checked 312 stored positions with stock server hull traces. It flagged 49 scanner entries and 11 live entries. The saved Ticket landing passed. The client hides flagged entries on map load and only adds new live entries after confirmed landing and takeoff. The audit left the original file intact.
+
+The final Ticket ground run with forward held and a 10-probe budget completed **500/500**. The first run completed 494. A stronger outward release alone reached 495. Rejecting early stops during alignment kept the hull moving toward the saved landing. The result covers the 0.7-unit starting strip and recorded target in the runup test. The untargeted rising sweep scored 0/500 at 12 probes and 32/500 at 64.
+
+The dense finder sweep verified 13 jumps each at A- and B. Free Mode preserved all 108 key pairs retested at these two sites, with 72 sideways and 54 outward responses including diagonals.
+
+## Earlier baseline
 
 Tested with SteamCMD build 12426148, version 1.38.8.1. The server and local client Mirage files had SHA256 `1b5ba30d9757cbab1b9f49a04dac7dd59d995f27959bea28c64854ac8ad07aac`.
 

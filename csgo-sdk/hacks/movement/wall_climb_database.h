@@ -44,12 +44,15 @@ namespace n_wall_climb::database
 		advanced::move_t move;
 		std::optional< float > plane = std::nullopt;
 		source_t source = source_t::legacy;
+		// Runtime-only. Keep old records on disk so reopening a map can
+		// recheck its geometry without permanently removing user data.
+		bool floor = false;
 
 		bool usable( ) const
 		{
 			// Old scans sometimes started already grounded. Keep these records
 			// on disk but don't guide a jump to one until it is revalidated.
-			return source != source_t::legacy || move.keys || move.into != 0.f || start.dist_sq( land ) > 1.e-8f;
+			return !floor && ( source != source_t::legacy || move.keys || move.into != 0.f || start.dist_sq( land ) > 1.e-8f );
 		}
 
 		// The player origin is a hull radius away. Project horizontally
@@ -64,7 +67,7 @@ namespace n_wall_climb::database
 		bool valid( ) const
 		{
 			return land.dot( land ) < 4.e9f && start.dist_sq( land ) <= 64.f * 64.f && std::fabs( normal.dot( normal ) - 1.f ) < 0.01f &&
-			       std::fabs( normal.z ) <= 0.35f && std::fabs( move.into ) <= 450.f &&
+			       std::fabs( normal.z ) <= 0.35f && std::fabs( move.into ) <= 450.f && std::fabs( move.side ) <= 450.f &&
 			       ( !plane || std::fabs( land.dot( normal ) - *plane ) <= 64.f );
 		}
 	};
@@ -76,6 +79,10 @@ namespace n_wall_climb::database
 		bool confirmed( int now, bool grounded, pos_t actual ) const
 		{
 			return cmd >= 0 && now == cmd + 1 && grounded && point.land.dist_sq( actual ) <= 0.25f;
+		}
+		bool launched( int now, bool grounded, pos_t actual, float vz ) const
+		{
+			return cmd >= 0 && now == cmd + 1 && !grounded && vz > 100.f && actual.z > point.land.z;
 		}
 	};
 
@@ -103,6 +110,13 @@ namespace n_wall_climb::database
 		}
 
 	public:
+		template < class IsFloor >
+		void check_support( IsFloor is_floor )
+		{
+			for ( auto& p : points )
+				p.floor = is_floor( p.land, p.normal );
+		}
+
 		const auto& entries( ) const
 		{
 			return points;
@@ -132,8 +146,10 @@ namespace n_wall_climb::database
 				if ( row >> distance ) {
 					p.plane = distance;
 					int kind;
-					if ( row >> kind && ( kind == 1 || kind == 2 ) )
+					if ( row >> kind && ( kind == 1 || kind == 2 ) ) {
 						p.source = static_cast< source_t >( kind );
+						row >> p.move.side;
+					}
 				}
 				if ( p.valid( ) )
 					points.push_back( p );
@@ -152,6 +168,29 @@ namespace n_wall_climb::database
 				if ( d < distance && p.usable( ) && ( !normal || normal->dot( p.normal ) > .9999f ) ) {
 					distance = d;
 					best     = &p;
+				}
+			}
+			return best;
+		}
+
+		// Use a confirmed foothold on this face for a slow vertical approach.
+		// Stay on this rung until the player has jumped from it.
+		const point_t* vertical_target( pos_t origin, pos_t normal, float ground_z ) const
+		{
+			const point_t* best = nullptr;
+			float score = 1.e9f;
+			for ( const auto& p : points ) {
+				if ( !p.usable( ) || p.source == source_t::legacy || normal.dot( p.normal ) < .9999f || p.land.z <= ground_z + 2.f )
+					continue;
+				const auto d = p.land - origin;
+				const float lateral = normal.x * d.y - normal.y * d.x;
+				if ( std::fabs( lateral ) > 4.f || std::fabs( d.x * normal.x + d.y * normal.y ) > 2.f ||
+				     d.z < -36.f || d.z > 65.f )
+					continue;
+				const float cost = std::fabs( lateral ) + .1f * std::fabs( d.z );
+				if ( cost < score ) {
+					score = cost;
+					best = &p;
 				}
 			}
 			return best;
@@ -217,8 +256,11 @@ namespace n_wall_climb::database
 			for ( const auto& p : points ) {
 				out << p.start.x << ' ' << p.start.y << ' ' << p.start.z << ' ' << p.land.x << ' ' << p.land.y << ' ' << p.land.z << ' ' << p.normal.x
 					<< ' ' << p.normal.y << ' ' << p.normal.z << ' ' << p.move.into << ' ' << p.move.duck << ' ' << p.move.keys;
-				if ( p.plane )
+				if ( p.plane ) {
 					out << ' ' << *p.plane << ' ' << static_cast< int >( p.source );
+					if ( p.move.side != 0.f )
+						out << ' ' << p.move.side;
+				}
 				out << '\n';
 			}
 			out.close( );

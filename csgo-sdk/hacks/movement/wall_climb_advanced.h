@@ -8,8 +8,8 @@ namespace n_wall_climb::advanced
 	// A neutral jump can pin a running player at the angled Mirage seam.
 	// Test this small outward wish before the fractional launch probes.
 	constexpr float launch_relief = -1.f;
-	// Positive closing points into the wall. Only the player's own keys
-	// can supply a wish along the wall.
+	// Positive closing points into the wall. A running catch can trim a
+	// fraction of a unit of speed to reach a different float on the seam.
 	struct state_t {
 		float gap, closing, along, z, vz;
 		bool duck, ground, walk;
@@ -20,6 +20,7 @@ namespace n_wall_climb::advanced
 	struct move_t {
 		float into;
 		bool duck, keys = false;
+		float side = 0.f;
 	};
 	struct input_t {
 		state_t start;
@@ -35,6 +36,10 @@ namespace n_wall_climb::advanced
 		bool free_move = false;
 		float half_gravity = 6.25f;
 		bool relaunch = false;
+		float slope = 0.f;
+		float user_into = 0.f, user_along = 0.f;
+		bool align = false;
+		float target_side = 0.f, target_gap = 0.f;
 	};
 	struct result_t {
 		move_t move{ };
@@ -58,7 +63,32 @@ namespace n_wall_climb::advanced
 			return false;
 		// Hitting the wall head-on can legitimately leave no horizontal
 		// velocity. Reject stops and reversals on a running pass.
-		return std::fabs( in.start.along ) <= 2.f || q.along * in.start.along > 0.f;
+		// During a slow correction, a stance change can ground and stop
+		// the hull on the edge before reaching the saved foothold.
+		if ( in.align && std::fabs( in.start.along ) <= 18.f )
+			return std::fabs( in.target_side ) <= .125f || std::fabs( in.start.along ) <= 2.f || q.along * in.start.along > 0.f;
+		return std::fabs( in.start.along ) <= 2.f || ( q.along * in.start.along > 0.f &&
+		       ( std::fabs( in.start.along ) < 200.f || std::fabs( q.along ) >= .99f * std::fabs( in.start.along ) ) );
+	}
+
+	inline bool side_request( const input_t& in )
+	{
+		// Looking slightly off-normal while holding forward is common.
+		return std::fabs( in.user_along ) > std::max( 1.f, .03f * in.user_into );
+	}
+
+	inline bool manual_steer( const input_t& in )
+	{
+		// Moving away or changing direction always belongs to the player.
+		// When running at air speed, holding the same strafe cannot add
+		// speed. Let prediction solve the inward press in that case.
+		if ( !in.free_move )
+			return false;
+		if ( in.user_into < -1.f )
+			return true;
+		if ( side_request( in ) )
+			return std::fabs( in.start.along ) < 200.f || in.user_along * in.start.along <= 0.f;
+		return in.user_into <= 1.f;
 	}
 
 	// A ceiling clip cancels the rise before the second half of gravity.
@@ -84,6 +114,8 @@ namespace n_wall_climb::advanced
 		const auto& s = in.start;
 		const float margin = in.displacement ? in.ulp : std::max( 0.002f, 4.f * in.ulp );
 		const bool catching = !in.jump && s.vz <= 150.f;
+		const bool align = in.align && !in.jump && !side_request( in ) && std::fabs( s.along ) <= 18.f;
+		const float desired = align ? std::clamp( in.target_side / in.dt, -16.f, 16.f ) : 0.f;
 		const int limit = catching ? 64 : ( in.jump ? 24 : 10 );
 		result_t best;
 		move_t tried[ 64 ];
@@ -96,7 +128,7 @@ namespace n_wall_climb::advanced
 			if ( done )
 				return;
 			for ( int i = 0; i < unique; ++i )
-				if ( tried[ i ].keys == m.keys && tried[ i ].duck == m.duck && tried[ i ].into == m.into )
+				if ( tried[ i ].keys == m.keys && tried[ i ].duck == m.duck && tried[ i ].into == m.into && tried[ i ].side == m.side )
 					return;
 			state_t q{ };
 			if ( best.probes >= limit || !predict( m, q ) ) {
@@ -128,12 +160,15 @@ namespace n_wall_climb::advanced
 				     q.gap < -in.ulp || ( in.jump && q.vz < in.min_launch ) )
 					return;
 				const float loss = std::max( 0.f, std::fabs( s.along ) - std::fabs( q.along ) );
-				if ( std::fabs( s.along ) > 2.f && q.along * s.along <= 0.f )
+				if ( !align && std::fabs( s.along ) > 2.f && ( q.along * s.along <= 0.f ||
+				     ( in.jump && std::fabs( s.along ) >= 200.f && std::fabs( q.along ) < .99f * std::fabs( s.along ) ) ) )
 					return;
 				float cost = std::fabs( q.gap - margin ) + loss * in.dt + 0.25f * std::fabs( q.closing ) * in.dt;
+				if ( align )
+					cost = std::fabs( q.gap - in.target_gap ) + std::fabs( q.along - desired ) * in.dt;
 				if ( !in.displacement && q.gap < margin * 0.5f )
 					cost += 0.01f;
-				if ( m.keys && in.steer && q.gap <= std::max( s.gap, margin ) + in.ulp )
+				if ( !align && m.keys && in.steer && q.gap <= std::max( s.gap, margin ) + in.ulp )
 					cost -= 0.015f;
 				if ( best.valid && cost >= best_cost )
 					return;
@@ -146,16 +181,27 @@ namespace n_wall_climb::advanced
 			best.setup = false;
 		};
 
-		// In free mode the actual movement keys are part of every probe.
-		// Never replay a stored wall press over a new movement direction.
-		if ( in.free_move ) {
+		if ( manual_steer( in ) ) {
 			test( { 0.f, in.duck, true }, nullptr, recheck_only );
 			if ( catching && !best.landed )
 				test( { 0.f, !in.duck, true }, nullptr, true );
 			return best;
 		}
 		if ( in.jump && in.relaunch ) {
+			// A tiny release can still pin the standing hull on a displacement
+			// edge when the previous crouch transition rounds differently.
+			if ( in.displacement && std::fabs( s.along ) < 20.f ) {
+				test( { -8.f, s.duck } );
+				if ( best.valid )
+					return best;
+			}
 			test( { launch_relief, s.duck } );
+			if ( !best.valid )
+				for ( float f : { -4.f, -8.f, -18.f, -32.f } ) {
+					test( { f, s.duck } );
+					if ( best.valid || done )
+						break;
+				}
 			if ( best.valid )
 				return best;
 		}
@@ -171,6 +217,14 @@ namespace n_wall_climb::advanced
 		// A missed hint must not remove a normal search candidate (including
 		// the coast measurement used for angled faces).
 		unique = 0;
+		if ( align ) {
+			// Aim at the recorded hull origin, independent of which triangle
+			// supplied the current trace. Only a predicted landing can win.
+			const float side = ( desired - s.along ) / ( in.accel * ( in.duck ? .34f : 1.f ) );
+			test( { press( s, in.target_gap, in.duck, in ), in.duck, false, std::clamp( side, -450.f, 450.f ) } );
+			if ( best.landed )
+				return best;
+		}
 		test( { 0.f, in.duck, true } );
 		state_t coast[ 2 ]{ };
 		test( { 0.f, in.duck }, &coast[ 0 ] );
@@ -210,6 +264,21 @@ namespace n_wall_climb::advanced
 		}
 		if ( best.landed )
 			return best;
+
+		// An angled brush rounds X and Y independently. Sample adjacent
+		// positions along the face while keeping the same inward speed.
+		// Only commit the small speed change on a measured landing.
+		if ( catching && !in.displacement && in.slope > .001f && std::fabs( s.along ) >= 200.f && s.gap <= .08f ) {
+			const float dv = std::min( .4f, in.ulp / ( in.slope * in.dt ) );
+			for ( float fraction : { .375f, .75f, .125f, .625f, .875f, .25f, .5f } ) {
+				const float side = -std::copysign( dv * fraction / in.accel, s.along );
+				for ( bool duck : { in.duck, !in.duck } ) {
+					test( { press( s, .5f * in.ulp, duck, in ), duck, false, side / ( duck ? .34f : 1.f ) }, nullptr, true );
+					if ( done || best.landed )
+						return best;
+				}
+			}
+		}
 
 		// Displacement catches in the replay often moved the hull just
 		// one or four float steps inward, even while rising. Aim relative
@@ -290,7 +359,15 @@ namespace n_wall_climb::advanced
 			const move_t first = best.move;
 			setup( first );
 		}
-		// Leave room for a preview even with just twelve probes available.
+		// Reserve the first preview even with just twelve probes available.
+		if ( !done && !best.setup && !best.landed && in.displacement && s.gap <= .08f ) {
+			for ( float steps : { 4.f, 2.f, -1.f, 3.f, -2.f, 0.f, 6.f, 8.f } ) {
+				aim( 0, steps * in.ulp );
+				aim( 1, steps * in.ulp );
+				if ( done || best.landed )
+					return best;
+			}
+		}
 		if ( !done && !best.setup )
 			fine( 2.f, 8.f );
 		for ( float gap : { 0.f, in.ulp, -in.ulp, 0.03125f } )
