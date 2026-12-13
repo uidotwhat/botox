@@ -1,5 +1,6 @@
 #include "../../csgo-sdk/hacks/movement/wall_climb_advanced.h"
 #include "../../csgo-sdk/hacks/movement/wall_climb_database.h"
+#include "../../csgo-sdk/hacks/movement/wall_climb_scan.h"
 #include <chrono>
 #include <cstdio>
 
@@ -167,6 +168,38 @@ bool guards( )
 	return launch.valid && launch.end.vz == 280.f;
 }
 
+bool regions( )
+{
+	using namespace n_wall_climb::database;
+	using namespace n_wall_climb::scan;
+	const pos_t origin{ 8, 24, 16 };
+	for ( pos_t normal : { pos_t{ 1, 0, 0 }, pos_t{ 0, -1, 0 }, pos_t{ .6f, .8f, 0 }, pos_t{ .96f, 0, -.28f } } ) {
+		for ( float sign : { 1.f, -1.f } ) {
+			region_t box;
+			if ( box.begin( ) || !box.select( origin, normal ) || box.begin( ) || box.select( origin + normal * 4.f, normal ) || box.corners != 1 )
+				return false;
+			const auto other = origin + box.along * ( sign * 11.f ) + box.up * ( -sign * 6.5f );
+			if ( box.select( other, normal * -1.f ) || !box.select( other, normal ) || !box.begin( ) || box.total( ) != 56 ||
+			     box.contains( other + normal * 5.f ) || box.contains( box.at( 1.5f, .5f ) ) )
+				return false;
+			pos_t last{ };
+			int visits = 0;
+			while ( box.busy ) {
+				last = box.next( );
+				if ( !box.contains( last ) || ++visits > box.total( ) || std::fabs( ( last - origin ).dot( normal ) ) > .0001f )
+					return false;
+				point_t p{ last, last + pos_t{ normal.x, normal.y, 0 } * 20.f, normal, { }, origin.dot( normal ) };
+				if ( !p.valid( ) || p.marker( ).dist_sq( last ) > .00001f || p.marker( ).z != last.z )
+					return false;
+			}
+			if ( visits != box.total( ) || last.dist_sq( other ) > .00001f || !box.begin( ) || box.cursor || !box.select( origin, normal ) ||
+			     box.busy || box.corners != 1 )
+				return false;
+		}
+	}
+	return true;
+}
+
 bool learning( const std::filesystem::path& dir )
 {
 	using namespace n_wall_climb::database;
@@ -186,7 +219,8 @@ bool learning( const std::filesystem::path& dir )
 	auto corner   = p;
 	corner.normal = { 0, -1, 0 };
 	db.remember( corner );
-	auto high = p;
+	auto high  = p;
+	high.plane = -6.25f;
 	high.land.z += 8.f;
 	high.start.z += 8.f;
 	db.remember( high );
@@ -198,6 +232,8 @@ bool learning( const std::filesystem::path& dir )
 	const auto* hit  = reload.nearest( p.start, &p.normal );
 	const auto* turn = reload.nearest( p.start, &corner.normal );
 	const auto* up   = reload.nearest( high.start, &p.normal );
+	if ( !up || !hit || up->marker( ).x != -6.25f || hit->marker( ).x != -6.f || reload.remember( p, false ) )
+		return false;
 	if ( reload.entries( ).size( ) != 3 || !hit || !turn || !up || hit->move.into != p.move.into || !hit->move.duck || turn->normal.y != -1 ||
 	     up->land.z != high.land.z || reload.nearest( { 100, 100, 100 }, &p.normal ) )
 		return false;
@@ -239,19 +275,27 @@ bool learning( const std::filesystem::path& dir )
 		if ( r.setup != reaches || ( reaches && ( r.move.into != target || r.next.into != p.move.into || r.probes > 10 ) ) )
 			return false;
 	}
-	return true;
+	if ( !db.remember( p ) || !db.save( ) || !reload.clear( false ) || !reload.entries( ).empty( ) )
+		return false;
+	store_t fresh;
+	fresh.select( dir, "de_mirage" );
+	if ( !fresh.entries( ).empty( ) || !fresh.select( dir, "workshop/22/other" ) || fresh.entries( ).size( ) != 1 || !fresh.clear( true ) ||
+	     !fresh.entries( ).empty( ) || std::filesystem::exists( dir / "wallclimb" ) )
+		return false;
+	return fresh.remember( p ) && fresh.save( );
 }
 
 int main( )
 {
 	bool ok = guards( );
+	ok &= regions( );
 	const auto dir =
 		std::filesystem::temp_directory_path( ) / ( "wc-test-" + std::to_string( std::chrono::steady_clock::now( ).time_since_epoch( ).count( ) ) );
 	if ( !std::filesystem::create_directory( dir ) )
 		return 1;
 	ok &= learning( dir );
 	std::filesystem::remove_all( dir );
-	std::printf( "guards and database: %s\n", ok ? "ok" : "failed" );
+	std::printf( "guards, wall projection, scan regions and database: %s\n", ok ? "ok" : "failed" );
 	ok &= sweep( 12 );
 	ok &= sweep( 64 );
 	return ok ? 0 : 1;

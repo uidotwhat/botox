@@ -30,6 +30,7 @@
 #include "../lagcomp/lagcomp.h"
 #include "texturebug.h"
 #include "wall_climb.h"
+#include "wall_climb_scan.h"
 #include "movement_recorder.h"
 #include "edgebug.h"
 #include "edge_skip.h"
@@ -395,6 +396,7 @@ void n_movement::impl_t::on_create_move_pre( )
 	jetpack_bind( );
 	this->pixel_finder( g_ctx.m_cmd );
 	gnd_wish_check( "pixel_finder" );
+	n_wall_climb::scan::update( g_ctx.m_cmd );
 	this->ladder_freelook_climb( g_ctx.m_cmd );
 	if ( g_ctx.m_cmd && m_ladder_freelook_climb_data.m_phase != ladder_freelook_climb_data_t::phase_idle ) {
 		g_ctx.m_cmd->m_view_point = c_angle( 0.f, m_ladder_freelook_climb_data.m_server_yaw, 0.f );

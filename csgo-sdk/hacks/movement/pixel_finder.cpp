@@ -20,6 +20,7 @@
 #include "texturebug.h"
 #include "texturebug_common.h"
 #include "wall_climb.h"
+#include "wall_climb_scan.h"
 #include "edgebug.h"
 #include "pixel_finder_scan.h"
 #include "pixel_finder_map.h"
@@ -596,6 +597,115 @@ static int pf_spot( pf_ctx_t& c, const c_vector& col, float z, pf_spot_t& sp )
 		sp.o = sp.o + c.n * 1e-4f;
 	}
 	return pf_void( sp.o ) ? pf_void_start : pf_held;
+}
+
+// Sample the chosen face with both hulls. A thin support must actually
+// ground an airborne player and allow a fresh jump on the following tick.
+void n_wall_climb::scan::advance( const c_user_cmd& live, region_t& region, database::store_t& store )
+{
+	auto* local = g_ctx.m_local;
+	const int frame = g_interfaces.m_prediction->m_commands_predicted - 1;
+	if ( frame < 0 || !region.busy )
+		return;
+	const auto deadline = n_tick::qpc_now( ) + n_tick::qpc_freq( ) / 800; // ~1.25 ms per command
+	const auto v = []( pos_t p ) { return c_vector( p.x, p.y, p.z ); };
+	const auto pos = []( const c_vector& p ) { return pos_t{ p.m_x, p.m_y, p.m_z }; };
+	const auto saved_height = s_pf_h;
+	const auto tick = local->get_tick_base( );
+	c_user_cmd trial = live;
+	trial.m_forward_move = trial.m_side_move = trial.m_up_move = 0.f;
+	trial.m_buttons = 0;
+	auto c = pf_make_ctx( &trial, v( region.normal ) );
+	n_tb::c_trace_filter_tb_world_props filter( local );
+	bool simulated = false;
+	const auto down = [ & ]( const c_vector& origin, trace_t& hit ) {
+		ray_t ray( origin, origin - c_vector( 0.f, 0.f, 2.f ), pf_mins( ), pf_maxs( ) );
+		g_interfaces.m_engine_trace->trace_ray( ray, mask_playersolid, &filter, &hit );
+		return !hit.m_start_solid && !hit.m_all_solid && hit.m_fraction < 1.f && hit.m_plane.m_normal.m_z >= .7f;
+	};
+	const auto predict = [ & ]( const c_vector& start, bool duck, float into, database::point_t& point ) {
+		simulated = true;
+		g_prediction.restore_entity_to_predicted_frame( frame );
+		if ( ( ( local->get_flags( ) & fl_ducking ) != 0 ) != duck &&
+		     !pf_arm( &trial, start + c.n * 32.f, 0, duck ) )
+			return false;
+		pf_place( start, c_vector( 0.f, 0.f, -32.f ) );
+		trial.m_buttons = duck ? in_duck : 0;
+		trial.m_forward_move = into;
+		trial.m_side_move = 0.f;
+		n_tb::move_fix_to_yaw( c.into.to_angle( ).m_y, trial );
+		g_prediction.begin( local, &trial );
+		g_prediction.end( local );
+		if ( !( local->get_flags( ) & fl_onground ) || pf_move_type( local ) != move_type_walk )
+			return false;
+		point.start = pos( start );
+		point.land = pos( local->get_abs_origin( ) );
+		point.move = { into, duck };
+		if ( !point.valid( ) || !region.contains( point.marker( ) ) )
+			return false;
+		trial.m_buttons |= in_jump;
+		trial.m_forward_move = trial.m_side_move = 0.f;
+		local->get_tick_base( ) = tick + 1;
+		g_prediction.begin( local, &trial );
+		g_prediction.end( local );
+		local->get_tick_base( ) = tick;
+		return !( local->get_flags( ) & fl_onground ) && pf_move_type( local ) == move_type_walk &&
+		       local->get_velocity( ).m_z > 100.f && local->get_abs_origin( ).m_z > point.land.z;
+	};
+
+	const auto sample = [ & ]( pos_t cell ) {
+		// Check the local face to exclude holes, recesses and other walls
+		// crossing the rectangle. A short wall may end just below the feet.
+		const auto at = v( cell ) - c_vector( 0.f, 0.f, .55f );
+		trace_t face{};
+		ray_t ray( at + c.n * 2.f, at - c.n * 2.f );
+		g_interfaces.m_engine_trace->trace_ray( ray, mask_playersolid, &filter, &face );
+		if ( !face.did_hit( ) || face.m_start_solid || face.m_all_solid || botox_is_ladder_trace( face ) ||
+		     face.m_plane.m_normal.dot_product( v( region.normal ) ) < .995f )
+			return;
+		database::point_t p{};
+		p.normal = pos( face.m_plane.m_normal );
+		p.plane = n_tb::hull_plane_dist( face, c_vector{}, c_vector{} );
+		if ( std::fabs( p.normal.dot( cell ) - *p.plane ) > 1.f || std::fabs( p.normal.z ) > .35f )
+			return;
+		for ( bool duck : { false, true } ) {
+			s_pf_h = duck ? k_pf_hull : k_pf_stand_hull;
+			const c_vector feet = v( cell ) + c_vector( 0.f, 0.f, .95f );
+			const float shift = n_pf::wall_shift( feet.m_x, feet.m_y, feet.m_z, p.normal.x, p.normal.y, p.normal.z,
+			                                      *p.plane, c.n.m_x, c.n.m_y, 0.f, s_pf_h );
+			const c_vector flush = feet + c.n * shift;
+			// A flush seam can be narrower than .000125 units. Include
+			// the next representable position on the dominant wall axis.
+			const bool x_axis = std::fabs( c.n.m_x ) >= std::fabs( c.n.m_y );
+			const float axis = std::fabs( x_axis ? flush.m_x : flush.m_y );
+			const float grid = ( std::nextafter( axis, FLT_MAX ) - axis ) / std::fabs( x_axis ? c.n.m_x : c.n.m_y );
+			for ( const float offset : { 0.f, grid, .000125f, k_pf_gap_pj, k_pf_gap_rest } ) {
+				const c_vector start = flush + c.n * offset;
+				trace_t lip{}, outside{};
+				if ( !down( start, lip ) )
+					continue;
+				// Exclude ordinary floors and broad steps.
+				const auto& surface = lip.m_plane.m_normal;
+				const float rise = -k_pf_pj_floor * surface.dot_product( c.n ) / surface.m_z;
+				if ( down( start + c.n * k_pf_pj_floor + c_vector( 0.f, 0.f, rise ), outside ) &&
+				     std::fabs( outside.m_end.m_z - lip.m_end.m_z - rise ) < .25f )
+					continue;
+				if ( predict( start, duck, 0.f, p ) || predict( start, duck, pf_press( c.dt ), p ) ) {
+					if ( store.remember( p, false ) )
+						++region.added;
+					return;
+				}
+			}
+		}
+	};
+	do {
+		sample( region.next( ) );
+	} while ( region.busy && n_tick::qpc_now( ) < deadline );
+	s_pf_h = saved_height;
+	if ( simulated ) {
+		g_prediction.restore_entity_to_predicted_frame( frame );
+		n_tb::s_pred_dirty = true;
+	}
 }
 
 static c_vector pf_dot( const c_vector& face_pt, float z ) { return c_vector( face_pt.m_x, face_pt.m_y, z ); }

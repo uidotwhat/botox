@@ -1,5 +1,6 @@
 #include "menu_internal.h"
 #include "../movement/movement_recorder.h"
+#include "../movement/wall_climb.h"
 #include "../misc/particle_shapes.h"
 
 static bool move_mask_combo( const char* label, int& stored )
@@ -898,11 +899,32 @@ void n_menu::impl_t::tab_movement( )
 						ImGui::Checkbox( "advanced##wcadvanced", &GET_VARIABLE( g_variables.m_wall_climb_advanced, bool ) );
 						ImGui::Checkbox( "database##wcdb", &GET_VARIABLE( g_variables.m_wall_climb_database, bool ) );
 						if ( GET_VARIABLE( g_variables.m_wall_climb_database, bool ) ) {
+							ImGui::Label( "set point" );
+							ImGui::Keybind( "set point##wcdb", &GET_VARIABLE( g_variables.m_wall_climb_set_point, key_bind_t ) );
+							ImGui::Label( "find wallclimbs" );
+							ImGui::Keybind( "find wallclimbs##wcdb", &GET_VARIABLE( g_variables.m_wall_climb_find, key_bind_t ) );
 							ImGui::Checkbox( "show points##wcdb", &GET_VARIABLE( g_variables.m_wall_climb_show_points, bool ) );
 							if ( GET_VARIABLE( g_variables.m_wall_climb_show_points, bool ) ) {
 								ImGui::ColorEdit4( "point color##wcdb", &GET_VARIABLE( g_variables.m_wall_climb_point_color, c_color ), color_picker_alpha_flags );
 								ImGui::ColorEdit4( "nearest color##wcdb", &GET_VARIABLE( g_variables.m_wall_climb_nearest_color, c_color ), color_picker_alpha_flags );
 								ImGui::SliderFloat( "point size##wcdb", &GET_VARIABLE( g_variables.m_wall_climb_point_size, float ), 3.f, 24.f, "%.0f px" );
+							}
+							static bool clearing = false;
+							if ( !clearing ) {
+								if ( ImGui::Button( "clear database##wcdb", ImVec2( -1.f, 16.f ) ) )
+									clearing = true;
+							} else {
+								ImGui::Label( "clear saved wallclimbs?" );
+								if ( ImGui::Button( "this map##wcdb", ImVec2( -1.f, 16.f ) ) ) {
+									n_wall_climb::request_clear( false );
+									clearing = false;
+								}
+								if ( ImGui::Button( "all maps##wcdb", ImVec2( -1.f, 16.f ) ) ) {
+									n_wall_climb::request_clear( true );
+									clearing = false;
+								}
+								if ( ImGui::Button( "cancel##wcdb", ImVec2( -1.f, 16.f ) ) )
+									clearing = false;
 							}
 						}
 						if ( GET_VARIABLE( g_variables.m_wall_climb_advanced, bool ) )

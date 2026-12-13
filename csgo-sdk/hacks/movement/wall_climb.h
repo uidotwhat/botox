@@ -5,6 +5,8 @@ class c_user_cmd;
 
 namespace n_wall_climb
 {
+	void request_clear( bool all_maps );
+
 	struct impl_t {
 	public:
 		void on_create_move( c_user_cmd* cmd );

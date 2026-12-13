@@ -1,11 +1,13 @@
 #include "wall_climb.h"
 #include "wall_climb_advanced.h"
 #include "wall_climb_database.h"
+#include "wall_climb_scan.h"
 #include "movement_internal.h"
 #include "texturebug.h"
 #include "texturebug_common.h"
 #include "edgebug.h"
 #include <cfloat>
+#include <atomic>
 #include <format>
 #include <vector>
 
@@ -131,6 +133,8 @@ namespace
 	namespace db = n_wall_climb::database;
 	db::store_t s_spots;
 	db::pending_t s_pending;
+	n_wall_climb::scan::region_t s_region;
+	std::atomic< int > s_clear{ 0 };
 	bool s_dirty = false;
 
 	db::pos_t position( const c_vector& p ) { return { p.m_x, p.m_y, p.m_z }; }
@@ -155,14 +159,135 @@ namespace
 		const char* map = g_interfaces.m_engine_client->get_level_name_short( );
 		if ( !map || !*map )
 			return false;
-		if ( s_spots.current( map ) )
-			return true;
-		flush_spots( );
-		if ( s_dirty )
-			return false;
-		if ( s_spots.select( g_config.m_path, map ) )
+		if ( !s_spots.current( map ) ) {
+			flush_spots( );
+			if ( s_dirty )
+				return false;
+			s_spots.select( g_config.m_path, map );
 			s_pending = { };
+			s_region = { };
+		}
+		if ( const int clear = s_clear.exchange( 0 ) ) {
+			s_region = { };
+			s_pending = { };
+			flush_spots( );
+			if ( s_dirty || !s_spots.clear( clear == 2 ) )
+				movement_add_window( 3, "could not clear wallclimb database" );
+			else
+				movement_add_window( 3, clear == 2 ? "cleared all wallclimbs" : "cleared wallclimbs on this map" );
+		}
 		return true;
+	}
+
+	// Both binds are single actions, including when a key is held for many commands.
+	struct action_t {
+		int key = 0;
+		unsigned int releases = 0;
+		bool held = false;
+		bool pressed( const key_bind_t& bind )
+		{
+			const int vk = bind.m_key > 0 && bind.m_key < 256 ? bind.m_key : 0;
+			const auto seq = g_input.m_release_seq[ vk ];
+			const bool down = vk && g_input.is_key_down( vk );
+			const bool tapped = key == vk && seq != releases;
+			const bool edge = ( down && ( key != vk || !held || tapped ) ) || ( tapped && !held );
+			key = vk;
+			releases = seq;
+			held = down;
+			return vk && edge && !g_input.keys_blocked( );
+		}
+	};
+
+	void scan_controls( const c_user_cmd& cmd )
+	{
+		static action_t setting, finding;
+		if ( setting.pressed( GET_VARIABLE( g_variables.m_wall_climb_set_point, key_bind_t ) ) ) {
+			c_angle view{};
+			g_interfaces.m_engine_client->get_view_angles( view );
+			const auto eye = g_ctx.m_local->get_eye_position( );
+			const auto dir = c_vector::fromAngle( c_vector( view.m_x, view.m_y, 0.f ) );
+			trace_t hit{};
+			ray_t ray( eye, eye + dir * 6000.f );
+			n_tb::c_trace_filter_tb_world_props filter( g_ctx.m_local );
+			g_interfaces.m_engine_trace->trace_ray( ray, mask_playersolid, &filter, &hit );
+			const auto n = hit.m_plane.m_normal;
+			if ( !hit.did_hit( ) || hit.m_start_solid || hit.m_all_solid || n.length_2d( ) < .9f ||
+			     std::fabs( n.m_z ) > k_wall_nz || botox_is_ladder_trace( hit ) ) {
+				movement_add_window( 2, "aim at a wall" );
+			} else {
+				const float d = n_tb::hull_plane_dist( hit, c_vector{}, c_vector{} );
+				const auto on_face = hit.m_end + n * ( d - hit.m_end.dot_product( n ) );
+				if ( !s_region.select( position( on_face ), position( n ) ) )
+					movement_add_window( 3, "pick the opposite corner on the same wall" );
+				else if ( s_region.corners == 1 )
+					movement_add_window( 2, "wallclimb point 1 saved" );
+				else
+					movement_add_window( 2, "area ready · press find wallclimbs" );
+			}
+		}
+		if ( finding.pressed( GET_VARIABLE( g_variables.m_wall_climb_find, key_bind_t ) ) ) {
+			if ( s_region.busy ) {
+				s_region.busy = false;
+				movement_add_window( 2, "wallclimb scan stopped" );
+			} else if ( !s_region.begin( ) )
+				movement_add_window( 2, "set two corners on the wall first" );
+		}
+		if ( !s_region.busy )
+			return;
+		const int before = s_region.added;
+		n_wall_climb::scan::advance( cmd, s_region, s_spots );
+		s_dirty |= s_region.added != before;
+		if ( !s_region.busy )
+			movement_add_window( 3, std::format( "wallclimb scan complete · {} new points", s_region.added ) );
+	}
+
+	void render_selection( )
+	{
+		if ( !s_region.corners )
+			return;
+		const auto shade = c_color( 203, 205, 211, 235 ).get_u32( );
+		const auto project = []( db::pos_t p, c_vector_2d& out ) {
+			return g_render.world_to_screen( c_vector( p.x, p.y, p.z ), out );
+		};
+		const auto label = [ & ]( c_vector_2d s, const std::string& value ) {
+			auto* font = g_render.m_fonts[ e_font_names::font_name_verdana_11 ];
+			if ( !font )
+				return;
+			text_draw_object_t text{};
+			text.m_font = font;
+			text.m_color = c_color( 255, 255, 255, 255 ).get_u32( );
+			text.m_position = c_vector_2d( s.m_x - font->CalcTextSizeA( font->FontSize, FLT_MAX, 0.f, value.c_str( ) ).x * .5f, s.m_y - font->FontSize * .5f );
+			text.m_text = value;
+			text.m_draw_flags = text_flag_dropshadow;
+			g_render.m_draw_data.emplace_back( e_draw_type::draw_type_text, std::make_any< text_draw_object_t >( text ) );
+		};
+		if ( s_region.corners == 2 ) {
+			poly_draw_object_t box{};
+			box.m_color = c_color( 154, 158, 165, 55 ).get_u32( );
+			box.m_count = 4;
+			auto& p = box.m_points;
+			if ( project( s_region.first, p[ 0 ] ) && project( s_region.at( 1, 0 ), p[ 1 ] ) &&
+			     project( s_region.at( 1, 1 ), p[ 2 ] ) && project( s_region.at( 0, 1 ), p[ 3 ] ) ) {
+				const auto a = p[ 1 ] - p[ 0 ], b = p[ 3 ] - p[ 0 ];
+				if ( a.m_x * b.m_y < a.m_y * b.m_x )
+					std::swap( p[ 1 ], p[ 3 ] );
+				g_render.m_draw_data.emplace_back( e_draw_type::draw_type_poly, std::make_any< poly_draw_object_t >( box ) );
+				for ( int i = 0; i < 4; ++i )
+					g_render.m_draw_data.emplace_back( e_draw_type::draw_type_line,
+						std::make_any< line_draw_object_t >( p[ i ], p[ ( i + 1 ) % 4 ], shade, 1.f ) );
+			}
+			c_vector_2d centre;
+			if ( s_region.busy && project( s_region.at( .5f, .5f ), centre ) )
+				label( centre, std::format( "{}%  |  {} new", 100LL * s_region.cursor / s_region.total( ), s_region.added ) );
+		}
+		for ( int i = 0; i < s_region.corners; ++i ) {
+			c_vector_2d s;
+			if ( !project( i ? s_region.at( 1, 1 ) : s_region.first, s ) )
+				continue;
+			g_render.m_draw_data.emplace_back( e_draw_type::draw_type_filled_circle,
+				std::make_any< filled_circle_draw_object_t >( filled_circle_draw_object_t( s, 9.f, c_color( 98, 102, 110, 235 ).get_u32( ), 24 ) ) );
+			label( s, i ? "2" : "1" );
+		}
 	}
 
 	const std::vector< float >& fine_rungs( )
@@ -213,6 +338,26 @@ namespace
 		x = f * std::cosf( a ) + s * std::sinf( a );
 		y = f * std::sinf( a ) - s * std::cosf( a );
 	}
+}
+
+void n_wall_climb::request_clear( bool all_maps )
+{
+	if ( g_interfaces.m_engine_client->is_in_game( ) )
+		s_clear.store( all_maps ? 2 : 1 );
+}
+
+// Keep selection and scanning available in practice noclip. Only the
+// normal movement path below may take ownership of a jump.
+void n_wall_climb::scan::update( const c_user_cmd* cmd )
+{
+	if ( !cmd || !g_ctx.m_local || !GET_VARIABLE( g_variables.m_wall_climb, bool ) || !select_map( ) ) {
+		s_region = { };
+		return;
+	}
+	if ( g_ctx.m_local->is_alive( ) )
+		scan_controls( *cmd );
+	else
+		s_region.busy = false;
 }
 
 bool n_wall_climb::impl_t::caught( const c_user_cmd* cmd ) const
@@ -324,6 +469,7 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 	if ( !cmd || !local || !local->is_alive( ) || !GET_VARIABLE( g_variables.m_wall_climb, bool ) || local->get_move_type( ) != move_type_walk ) {
 		m_holding = false;
 		s_pending = { };
+		s_region.busy = false;
 		return;
 	}
 	// the ground / jump reads below want this cmd's START: a feature before us may leave the entity on a sim END ( a sim that lands a
@@ -1761,8 +1907,13 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 			step( you );
 			verified = !( local->get_flags( ) & fl_onground ) || landing.m_z > local->get_abs_origin( ).m_z + k_land_above;
 		}
-		if ( verified && ( !m_jump_hop || ( m_ground_z > -1.e8f && landing.m_z > m_ground_z + k_land_above ) ) )
+		if ( verified && ( !m_jump_hop || ( m_ground_z > -1.e8f && landing.m_z > m_ground_z + k_land_above ) ) ) {
 			s_pending = { cmd->m_command_number, { position( origin ), position( landing ), normal, chosen } };
+			if ( !recheck_only )
+				s_pending.point.plane = wall_tr.m_plane.m_distance;
+			else if ( lip_hint )
+				s_pending.point.plane = lip_hint->plane;
+		}
 	}
 	const long long us = budget.used_us( );
 	if ( !advanced_on && GET_VARIABLE( g_variables.m_wall_climb_visualize, bool ) ) {
@@ -1878,20 +2029,25 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 // face wc reads, where the sent cmd takes you ( green end = a land over your jump floor ), on ground the spot scan along the wall
 void n_wall_climb::impl_t::render( )
 {
-	flush_spots( );
-	if ( GET_VARIABLE( g_variables.m_wall_climb, bool ) && GET_VARIABLE( g_variables.m_wall_climb_show_points, bool ) &&
-	     g_ctx.m_local && g_ctx.m_local->is_alive( ) && g_interfaces.m_engine_client->is_in_game( ) && select_map( ) ) {
+	if ( !s_region.busy )
+		flush_spots( );
+	const bool database_visible = GET_VARIABLE( g_variables.m_wall_climb, bool ) && g_interfaces.m_engine_client->is_in_game( ) &&
+	                              select_map( ) && g_ctx.m_local && g_ctx.m_local->is_alive( );
+	if ( database_visible )
+		render_selection( );
+	if ( database_visible && GET_VARIABLE( g_variables.m_wall_climb_show_points, bool ) ) {
 		const auto player = position( g_ctx.m_local->get_abs_origin( ) );
 		const float range = std::max( 1.f, GET_VARIABLE( g_variables.m_points_max_dist, float ) );
 		const auto* nearest = s_spots.nearest( player, nullptr, range );
 		const float size = std::clamp( GET_VARIABLE( g_variables.m_wall_climb_point_size, float ), 3.f, 24.f );
 		for ( const auto& spot : s_spots.entries( ) ) {
-			const auto& p = spot.land;
+			const auto p = spot.marker( );
 			const float dist = std::sqrt( player.dist_sq( p ) );
 			c_vector_2d screen;
-			if ( dist > range || !g_render.world_to_screen( c_vector( p.x, p.y, p.z ), screen ) )
+			const bool selected = s_region.contains( p );
+			if ( ( dist > range && !selected ) || !g_render.world_to_screen( c_vector( p.x, p.y, p.z ), screen ) )
 				continue;
-			const float alpha = GET_VARIABLE( g_variables.m_points_distance_fade, bool ) ? std::clamp( ( range - dist ) / ( 0.4f * range ), 0.f, 1.f ) : 1.f;
+			const float alpha = !selected && GET_VARIABLE( g_variables.m_points_distance_fade, bool ) ? std::clamp( ( range - dist ) / ( 0.4f * range ), 0.f, 1.f ) : 1.f;
 			const float radius = GET_VARIABLE( g_variables.m_points_distance_shrink, bool ) ? size * std::clamp( 1.f - ( dist - 300.f ) / 470.f, 0.36f, 1.f ) : size;
 			const auto& tint = &spot == nearest ? GET_VARIABLE( g_variables.m_wall_climb_nearest_color, c_color ) : GET_VARIABLE( g_variables.m_wall_climb_point_color, c_color );
 			const auto color = tint.get_u32( alpha );
