@@ -5,12 +5,16 @@
 
 namespace n_wall_climb::advanced
 {
+	// A neutral jump can pin a running player at the angled Mirage seam.
+	// Test this small outward wish before the fractional launch probes.
+	constexpr float launch_relief = -1.f;
 	// Positive closing points into the wall. Only the player's own keys
 	// can supply a wish along the wall.
 	struct state_t {
 		float gap, closing, along, z, vz;
 		bool duck, ground, walk;
 		float x = 0.f, y = 0.f;
+		bool pinned = false;
 		float speed( ) const { return std::hypot( closing, along ); }
 	};
 	struct move_t {
@@ -28,6 +32,9 @@ namespace n_wall_climb::advanced
 		float learned_gap = -1.f;
 		float landing_gap = -1.f;
 		bool steer = false;
+		bool free_move = false;
+		float half_gravity = 6.25f;
+		bool relaunch = false;
 	};
 	struct result_t {
 		move_t move{ };
@@ -54,6 +61,13 @@ namespace n_wall_climb::advanced
 		return std::fabs( in.start.along ) <= 2.f || q.along * in.start.along > 0.f;
 	}
 
+	// A ceiling clip cancels the rise before the second half of gravity.
+	// A stop alone isn't a catch. It can only seed a verified second step.
+	inline bool head_contact( float rising, float after, float half_gravity )
+	{
+		return rising > 3.f * half_gravity && std::fabs( after + half_gravity ) < .1f;
+	}
+
 	inline float press( const state_t& s, float target, bool duck, const input_t& in )
 	{
 		const float closing = ( s.gap - target ) / in.dt;
@@ -76,6 +90,8 @@ namespace n_wall_climb::advanced
 		int unique = 0;
 		float best_cost = 0.f;
 		bool done = false;
+		bool clipped = false;
+		move_t contact{};
 		const auto test = [ & ]( move_t m, state_t* measured = nullptr, bool catch_only = false ) {
 			if ( done )
 				return;
@@ -89,6 +105,11 @@ namespace n_wall_climb::advanced
 			}
 			tried[ unique++ ] = m;
 			++best.probes;
+			if ( !clipped && !in.jump && ( q.walk || q.pinned ) && !q.ground && q.duck == m.duck &&
+			     q.gap >= -in.ulp && q.gap <= .08f && head_contact( s.vz, q.vz, in.half_gravity ) ) {
+				contact = m;
+				clipped = true;
+			}
 			if ( !q.walk || !std::isfinite( q.speed( ) ) || !std::isfinite( q.gap ) )
 				return;
 			if ( measured )
@@ -102,7 +123,9 @@ namespace n_wall_climb::advanced
 				     ( q.z <= best.end.z + 0.5f && std::fabs( q.along ) <= std::fabs( best.end.along ) + 0.01f ) ) )
 					return;
 			} else {
-				if ( catch_only || best.landed || best.setup || m.duck != in.duck || q.gap < -in.ulp || ( in.jump && q.vz < in.min_launch ) )
+				const bool launch_stance = in.jump && in.relaunch && m.duck == s.duck;
+				if ( catch_only || best.landed || best.setup || ( m.duck != in.duck && !launch_stance ) ||
+				     q.gap < -in.ulp || ( in.jump && q.vz < in.min_launch ) )
 					return;
 				const float loss = std::max( 0.f, std::fabs( s.along ) - std::fabs( q.along ) );
 				if ( std::fabs( s.along ) > 2.f && q.along * s.along <= 0.f )
@@ -123,6 +146,19 @@ namespace n_wall_climb::advanced
 			best.setup = false;
 		};
 
+		// In free mode the actual movement keys are part of every probe.
+		// Never replay a stored wall press over a new movement direction.
+		if ( in.free_move ) {
+			test( { 0.f, in.duck, true }, nullptr, recheck_only );
+			if ( catching && !best.landed )
+				test( { 0.f, !in.duck, true }, nullptr, true );
+			return best;
+		}
+		if ( in.jump && in.relaunch ) {
+			test( { launch_relief, s.duck } );
+			if ( best.valid )
+				return best;
+		}
 		if ( in.planned && !in.jump )
 			test( in.next, nullptr, true );
 		if ( recheck_only || best.landed )
@@ -160,16 +196,18 @@ namespace n_wall_climb::advanced
 				return best;
 		}
 		if ( in.jump ) {
-			if ( !best.valid )
-				for ( int i = 1; i <= 16 && !done; ++i )
+			if ( !best.valid ) {
+				test( { launch_relief, in.duck } );
+				for ( int i = 1; i < 16 && !done && !best.valid; ++i )
 					test( { -i / 16.f, in.duck } );
+			}
 			return best;
 		}
-		if ( !catching )
-			return best;
 		// Keep the first six probes useful even on a busy tick.
-		aim( 0, 0.5f * in.ulp );
-		aim( 1, 0.5f * in.ulp );
+		if ( catching ) {
+			aim( 0, 0.5f * in.ulp );
+			aim( 1, 0.5f * in.ulp );
+		}
 		if ( best.landed )
 			return best;
 
@@ -187,8 +225,13 @@ namespace n_wall_climb::advanced
 					return;
 			}
 		};
-		fine( 1.f, 4.f );
-		if ( done || best.landed )
+		if ( catching && !clipped )
+			fine( 1.f, 4.f );
+		// Rising into the face can stop the ascent for a single tick.
+		// Never send the deliberate press without a proven follow-up.
+		if ( !best.landed && !clipped && s.vz > 3.f * in.half_gravity && s.gap <= .04f && std::fabs( s.along ) <= 2.f )
+			test( { 30.f, in.duck }, nullptr, true );
+		if ( done || best.landed || ( !catching && !clipped ) )
 			return best;
 
 		// Try a few two-tick catches before spending the budget on fine
@@ -202,7 +245,8 @@ namespace n_wall_climb::advanced
 					break;
 				}
 				++best.probes;
-				if ( !q.walk || q.ground || q.duck != a.duck || q.gap < -in.ulp ||
+				if ( ( !q.walk && !( q.pinned && head_contact( s.vz, q.vz, in.half_gravity ) ) ) ||
+				     q.ground || q.duck != a.duck || q.gap < -in.ulp ||
 				     ( std::fabs( s.along ) > 2.f && s.along * q.along <= 0.f ) )
 					break;
 				const move_t b = second ? *second : move_t{ press( q, 0.5f * in.ulp, duck, in ), duck };
@@ -221,6 +265,18 @@ namespace n_wall_climb::advanced
 				}
 			}
 		};
+		if ( clipped ) {
+			const move_t release{ 0.f, !contact.duck };
+			setup( contact, &release );
+			if ( done || best.setup )
+				return best;
+			setup( contact );
+			if ( done || best.setup || !catching )
+				return best;
+			fine( 1.f, 4.f );
+			if ( done || best.landed )
+				return best;
+		}
 		// Recreate the saved approach distance using this tick's velocity.
 		// Only align if the next step from that position actually catches.
 		if ( !done && in.learned && !in.learned->keys && in.learned_gap >= 0.f && in.learned_gap <= 2.f ) {
@@ -230,7 +286,7 @@ namespace n_wall_climb::advanced
 			if ( best.setup )
 				return best;
 		}
-		if ( !done && best.valid && ( s.vz <= 35.f || in.displacement ) ) {
+		if ( !done && best.valid ) {
 			const move_t first = best.move;
 			setup( first );
 		}

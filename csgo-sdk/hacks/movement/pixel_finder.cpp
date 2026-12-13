@@ -629,17 +629,20 @@ void n_wall_climb::scan::advance( const c_user_cmd& live, region_t& region, data
 	++stats.chunks;
 	// Start outside the face and replay an airborne approach, a landing,
 	// then a jump. A drop spawned on top of a ledge isn't a usable entry.
-	const auto predict = [ & ]( const c_vector& target, bool duck, float along, bool flip, float end_gap, database::point_t& point, float fall = 148.f ) {
+	const auto predict = [ & ]( const c_vector& target, bool duck, float along, bool flip, float end_gap,
+	                           database::point_t& point, float fall = 148.f, bool stop = false ) {
 		++stats.attempts;
 		stats.fast += std::fabs( along ) >= 250.f;
 		stats.rising += fall < 0.f;
-		const bool initial_duck = duck && !flip;
+		const bool initial_duck = duck != flip;
+		const float lift = stance_lift( initial_duck, duck );
 		const auto& n = point.normal;
 		const c_vector axis = c_vector( n.x, n.y, 0.f ).normalized( );
 		const c_vector tangent( axis.m_y, -axis.m_x, 0.f );
 		c_vector seed = target - tangent * ( 2.f * along * c.dt );
-		seed.m_z += .35f + 2.f * fall * c.dt - ( flip ? 9.f : 0.f );
-		const float gap = std::max( .002f, end_gap );
+		if ( !stop )
+			seed.m_z += .35f + 2.f * fall * c.dt - lift;
+		const float gap = stop ? 2.f * end_gap : std::max( .002f, end_gap );
 		const float shift = n_pf::wall_shift( seed.m_x, seed.m_y, seed.m_z, n.x, n.y, n.z, *point.plane,
 		                                      axis.m_x, axis.m_y, gap, initial_duck ? k_pf_hull : k_pf_stand_hull );
 		seed = seed + axis * shift;
@@ -680,33 +683,26 @@ void n_wall_climb::scan::advance( const c_user_cmd& live, region_t& region, data
 			local->get_tick_base( ) = tick;
 		};
 		pf_place( seed, tangent * along + c_vector( 0.f, 0.f, -fall - 2.f * c.pin ) );
-		step( 0, initial_duck, false, 0.f );
+		step( 0, initial_duck, false, stop ? 30.f : 0.f );
 		const auto approach = local->get_abs_origin( );
 		const auto velocity = local->get_velocity( );
+		const bool clipped = advanced::head_contact( -fall - 2.f * c.pin, velocity.m_z, std::fabs( c.pin ) );
 		if ( ( local->get_flags( ) & fl_onground ) || pf_move_type( local ) != move_type_walk ||
-		     std::fabs( velocity.m_z + fall ) > 5.f || ( along && velocity.dot_product( tangent ) * along <= 0.f ) ) {
+		     ( stop ? !clipped : std::fabs( velocity.m_z + fall ) > 5.f ) || ( along && velocity.dot_product( tangent ) * along <= 0.f ) ) {
 			++stats.early;
 			return false;
 		}
 		// Target the same final hull gap as the live Advanced controller.
-		const float z = approach.m_z + ( velocity.m_z + c.pin ) * c.dt + ( flip ? 9.f : 0.f );
-		advanced::input_t in{};
-		in.dt = c.dt;
-		in.accel = std::max( .001f, pf_air_accel( ) * c.dt * local->get_surface_friction( ) );
-		in.start.closing = -velocity.dot_product( axis );
-		// Avoid float cancellation at map coordinates where a single
-		// representable step can determine whether the hull catches.
-		const double dot = double( approach.m_x ) * n.x + double( approach.m_y ) * n.y + double( z ) * n.z;
-		const double support = 16. * ( std::fabs( double( n.x ) ) + std::fabs( double( n.y ) ) ) -
-		                       std::min( 0., double( n.z ) * s_pf_h );
-		in.start.gap = static_cast< float >( ( dot - *point.plane - support ) / ( axis.m_x * n.x + axis.m_y * n.y ) );
-		const float into = advanced::press( in.start, end_gap, duck, in );
+		const auto in = approach_input( pos( approach ), pos( velocity ), pos( axis ), n, *point.plane, s_pf_h, lift,
+		                                c.dt, c.pin, pf_air_accel( ) * c.dt * local->get_surface_friction( ) );
+		const float into = stop ? 0.f : advanced::press( in.start, end_gap, duck, in );
 		step( 1, duck, false, into );
 		point.start = pos( approach );
 		point.land = pos( local->get_abs_origin( ) );
 		point.move = { into, duck };
 		point.source = database::source_t::scan;
 		if ( !( local->get_flags( ) & fl_onground ) || pf_move_type( local ) != move_type_walk ||
+		     ( ( local->get_flags( ) & fl_ducking ) != 0 ) != duck ||
 		     !valid_contact( point, flip, ( velocity.m_z + c.pin ) * c.dt ) ||
 		     ( along && local->get_velocity( ).dot_product( tangent ) * along <= 0.f ) ) {
 			++stats.missed;
@@ -726,7 +722,9 @@ void n_wall_climb::scan::advance( const c_user_cmd& live, region_t& region, data
 			++stats.floors;
 			return false;
 		}
-		step( 2, duck, true, 0.f );
+		// Make sure the same launch works with the actual hull. A head
+		// contact or pin without a fresh, upward jump is not a climb.
+		step( 2, duck, true, advanced::launch_relief );
 		if ( ( local->get_flags( ) & fl_onground ) || pf_move_type( local ) != move_type_walk ||
 		     local->get_velocity( ).m_z <= 100.f || local->get_abs_origin( ).m_z <= point.land.z ) {
 			++stats.jump_failed;
@@ -816,9 +814,11 @@ void n_wall_climb::scan::advance( const c_user_cmd& live, region_t& region, data
 				if ( region.normal.z == 0.f && p.normal.z == 0.f && !lanes[ i ].needs_probe( pos( start ), bottom, [ & ]( float depth ) {
 					trace_t span{};
 					down( start, span, depth );
-					if ( !span.did_hit( ) || span.m_all_solid )
+					if ( span.m_all_solid || span.m_start_solid )
+						return start.m_z;
+					if ( !span.did_hit( ) )
 						return start.m_z - depth;
-					return span.m_start_solid ? start.m_z : span.m_end.m_z;
+					return span.m_end.m_z;
 				} ) )
 					continue;
 				trace_t lip{}, outside{};
@@ -842,30 +842,21 @@ void n_wall_climb::scan::advance( const c_user_cmd& live, region_t& region, data
 				     predict( lip.m_end, duck, speed, duck, offsets[ i ], p, fall ) ||
 				     predict( lip.m_end, duck, -speed, duck, offsets[ i ], p, fall ) )
 					return;
-				break;
+				// A later offset can reach the same lip with a different
+				// approach. An unsuccessful replay cannot rule it out.
 			}
 		}
 		// A failed vertical hit must not veto an airborne pass. Alternate
 		// speeds across columns and sample even narrow selections.
 		if ( ( column % 4 == 0 || column == region.columns - 1 ) && row % 2 == 0 ) {
-			s_pf_h = k_pf_hull;
-			const float gap = .5f * std::max( 1.9073486e-6f, std::fabs( std::nextafter( at.m_x, FLT_MAX ) - at.m_x ) * std::fabs( c.n.m_x ) +
-			                                  std::fabs( std::nextafter( at.m_y, FLT_MAX ) - at.m_y ) * std::fabs( c.n.m_y ) );
-			const float speed = ( column / 4 + row / 2 ) % 2 ? 270.f : 250.f;
-			const float direction = ( row & 2 ) ? 1.f : -1.f;
-			if ( !displacement && ( predict( v( cell ), true, 224.f, true, gap, p ) || predict( v( cell ), true, -224.f, true, gap, p ) ) )
-				return;
-			if ( predict( v( cell ), true, speed * direction, true, gap, p ) || !displacement )
-				return;
-			if ( predict( v( cell ), true, -speed * direction, true, gap, p ) ||
-			     predict( v( cell ), true, 64.f * direction, true, .0015f, p, -64.f ) )
-				return;
-			// A full standing hull can touch an upper triangle missed by
-			// every crouched sweep. Check it on the intervening phase.
-			if ( row & 2 ) {
-				s_pf_h = k_pf_stand_hull;
-				predict( v( cell ), false, ( column & 4 ) ? -speed : speed, false, gap, standing, -64.f );
-			}
+			airborne( column, row, displacement, [ & ]( bool duck, bool flip, float speed, float fall, bool stop = false ) {
+				s_pf_h = duck ? k_pf_hull : k_pf_stand_hull;
+				auto& face_point = duck ? p : standing;
+				const auto& n = face_point.normal;
+				const auto spacing = []( float x ) { return std::nextafter( std::fabs( x ), FLT_MAX ) - std::fabs( x ); };
+				const float grid = std::max( { 1.9073486e-6f, spacing( at.m_x ) * std::fabs( n.x ), spacing( at.m_y ) * std::fabs( n.y ) } );
+				return predict( v( cell ), duck, speed, flip, .5f * grid, face_point, fall, stop );
+			} );
 		}
 	};
 	do {

@@ -174,7 +174,60 @@ bool guards( )
             return true;
         },
         none );
-	return launch.valid && launch.end.vz == 280.f;
+	if ( !launch.valid || launch.end.vz != 280.f )
+		return false;
+	in.relaunch = true;
+	auto repeat = search( in, [ & ]( move_t m, state_t& q ) {
+		q = in.start;
+		q.ground = false;
+		q.vz = m.into == launch_relief ? 280.f : -6.25f;
+		return true;
+	}, none );
+	return repeat.valid && repeat.probes == 1 && repeat.move.into == launch_relief;
+}
+
+bool free_and_head_contacts( )
+{
+	input_t in{ { .002f, 0, 250, 28, 64, false, false, true }, 1.f / 64, 3.f / 64, .00006f, 20, false, false, false };
+	in.planned = in.free_move = true;
+	in.next = { 12.f, false };
+	in.learned = &in.next;
+	for ( bool recheck : { true, false } )
+		for ( bool catchable : { true, false } ) {
+			bool preserved = true;
+			const auto r = search( in, [ & ]( move_t m, state_t& q ) {
+				preserved &= m.keys && !m.into;
+				q = in.start;
+				q.duck = m.duck;
+				q.ground = m.duck && catchable;
+				return true;
+			}, []( move_t, state_t& ) { return false; }, recheck );
+			if ( !preserved || r.landed != catchable || r.valid != ( !recheck || catchable ) ||
+			     ( r.valid && ( !r.move.keys || r.move.duck != catchable ) ) )
+				return false;
+		}
+	in.planned = in.free_move = false;
+	in.learned = nullptr;
+	in.start.vz = 200.f;
+	for ( bool pin : { false, true } )
+		for ( bool ground : { false, true } ) {
+			in.start.along = pin ? 0.f : 250.f;
+			const auto r = search( in, [ & ]( move_t, state_t& q ) {
+				q = in.start;
+				q.vz = -6.25f;
+				q.walk = !pin;
+				q.pinned = pin;
+				return true;
+			}, [ & ]( move_t m, state_t& q ) {
+				q = in.start;
+				q.duck = m.duck;
+				q.ground = ground && m.duck;
+				return true;
+			} );
+			if ( r.landed || r.setup != ground || ( r.setup && !r.next.duck ) || ( pin && !ground && r.valid ) || r.probes > 10 )
+				return false;
+		}
+	return true;
 }
 
 bool regions( )
@@ -300,6 +353,23 @@ bool displacement_replay( )
 	const float rise = ( 61.430969f - 6.25f ) / 64.f;
 	if ( !valid_contact( ticket, true, rise ) || valid_contact( ticket, false, rise ) ||
 	     valid_contact( ticket, true ) || valid_contact( ticket, true, rise + .5f ) )
+		return false;
+
+	auto release = ticket;
+	release.move.duck = false;
+	release.land.z = release.start.z - 10.f;
+	if ( !valid_contact( release, true ) || valid_contact( release, false ) )
+		return false;
+	bool standing = false, crouch = false, slow = false, unduck = false, stopped = false;
+	airborne( 0, 0, true, [ & ]( bool duck, bool flip, float run, float fall, bool stop = false ) {
+		stopped |= stop && !duck && !flip && !run && fall < 0.f;
+		standing |= !duck && !flip && fall < 0;
+		crouch |= duck && flip;
+		slow |= std::fabs( run ) == 8.f;
+		unduck |= !duck && flip;
+		return false;
+	} );
+	if ( !standing || !crouch || !slow || !unduck || !stopped )
 		return false;
 
 	// Model only the measured one/four-ULP catch windows (25072, 24104).
@@ -456,6 +526,7 @@ bool moving_contacts( const std::filesystem::path& dir )
 int main( )
 {
 	bool ok = guards( );
+	ok &= free_and_head_contacts( );
 	ok &= regions( );
 	ok &= scan_guards( );
 	ok &= displacement_replay( );

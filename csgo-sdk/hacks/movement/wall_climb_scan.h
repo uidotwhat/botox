@@ -7,13 +7,61 @@ namespace n_wall_climb::scan
 {
 	using database::pos_t;
 
+	inline float stance_lift( bool from_duck, bool to_duck )
+	{
+		return from_duck == to_duck ? 0.f : to_duck ? 9.f : -9.f;
+	}
+
+	inline advanced::input_t approach_input( pos_t approach, pos_t velocity, pos_t axis, pos_t n, float plane,
+	                                         float height, float lift, float dt, float pin, float accel )
+	{
+		const float z = approach.z + ( velocity.z + pin ) * dt + lift;
+		advanced::input_t in{};
+		in.dt = dt;
+		in.accel = std::max( .001f, accel );
+		in.start.closing = -velocity.dot( axis );
+		// Avoid float cancellation at map coordinates where a single
+		// representable step can determine whether the hull catches.
+		const double dot = double( approach.x ) * n.x + double( approach.y ) * n.y + double( z ) * n.z;
+		const double support = 16. * ( std::fabs( double( n.x ) ) + std::fabs( double( n.y ) ) ) -
+		                       std::min( 0., double( n.z ) * height );
+		in.start.gap = static_cast< float >( ( dot - plane - support ) / ( axis.x * n.x + axis.y * n.y ) );
+		return in;
+	}
+
 	inline bool valid_contact( const database::point_t& point, bool crouch_transition, float rise = 0.f )
 	{
 		// A rising catch is possible near the apex. Require the measured
 		// rise after subtracting the airborne crouch offset, never just
 		// a grounded spawn or an unchanged position.
-		const float drop = point.start.z + ( crouch_transition ? 9.f : 0.f ) - point.land.z;
+		const float drop = point.start.z + stance_lift( point.move.duck != crouch_transition, point.move.duck ) - point.land.z;
 		return point.valid( ) && ( rise > 0.f ? drop < -.1f && std::fabs( drop + rise ) <= .125f : drop > .1f && drop < 10.f );
+	}
+
+	// Sparse airborne samples complement the vertical sweep. Test both
+	// phases even on a one-column selection. A short circuit here means
+	// the engine already proved a jump from this cell.
+	template < class Try >
+	bool airborne( int column, int row, bool displacement, Try attempt )
+	{
+		const int phase = column / 4 + row / 2;
+		const float speed = phase & 1 ? 270.f : 250.f;
+		const float sign = ( phase & 2 ) ? 1.f : -1.f;
+		const float run = sign * speed;
+		// Moving, standing, angled brush catches and slow, crouching
+		// displacement catches occur without a vertical trace hit.
+		if ( attempt( false, false, run, 148.f ) || attempt( false, false, -run, -64.f ) ||
+		     attempt( true, true, run, 148.f ) || attempt( true, true, -run, -64.f ) )
+			return true;
+		// Near-flush vertical rise followed by a neutral standing tick.
+		// A stopped rise must still ground and jump before it is recorded.
+		if ( attempt( false, false, 0.f, -67.5f, true ) )
+			return true;
+		if ( !displacement )
+			return attempt( true, true, 224.f * sign, 148.f ) || attempt( true, true, -224.f * sign, 148.f );
+		return attempt( true, true, -run, 148.f ) || attempt( true, true, 64.f * sign, -64.f ) ||
+		       attempt( true, true, 8.f * sign, 96.f ) || attempt( true, true, 0.f, -64.f ) ||
+		       attempt( false, true, -8.f * sign, 128.f ) || attempt( true, false, -run, 148.f );
 	}
 
 	// The ray can see a recessed triangle with another face touching the

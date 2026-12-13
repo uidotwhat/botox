@@ -1311,6 +1311,7 @@ namespace n_variables
 		ADD_VARIABLE( bool, m_wall_climb, false );
 		ADD_VARIABLE( key_bind_t, m_wall_climb_key, key_bind_t( 0, 1 ) );
 		ADD_VARIABLE( bool, m_wall_climb_advanced, false );
+		ADD_VARIABLE( bool, m_wall_climb_free_mode, false );
 		ADD_VARIABLE( bool, m_wall_climb_database, false );
 		ADD_VARIABLE( key_bind_t, m_wall_climb_set_point, key_bind_t( 0, 1 ) );
 		ADD_VARIABLE( key_bind_t, m_wall_climb_find, key_bind_t( 0, 1 ) );

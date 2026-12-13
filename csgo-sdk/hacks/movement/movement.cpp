@@ -1293,11 +1293,12 @@ void n_movement::impl_t::on_create_move_post( )
 						this->long_jump( );
 					else
 						m_long_jump_data.m_detected = m_long_jump_data.m_ducking = false;
-					this->adaptive_key_cancel( );
+					if ( !wc_caught )
+						this->adaptive_key_cancel( );
 					if ( !wc_caught && GET_VARIABLE( g_variables.m_mini_jump, bool ) &&
 					     g_input.check_input( &GET_VARIABLE( g_variables.m_mini_jump_key, key_bind_t ) ) )
 						this->mini_jump( );
-					if ( GET_VARIABLE( g_variables.m_pixel_surf_fix, bool ) )
+					if ( !wc_caught && GET_VARIABLE( g_variables.m_pixel_surf_fix, bool ) )
 						this->pixel_surf_fix( );
 					gnd_wish_check( "pixel_surf_fix" );
 					{
@@ -1338,6 +1339,14 @@ void n_movement::impl_t::on_create_move_post( )
 				this->anti_ladder( g_ctx.m_cmd );
 			}
 			gnd_wish_check( "anti_ladder", true );
+			// Free mode can exit early when steering away from the face.
+			// Keep WASD through later movement fixes on that tick too.
+			if ( g_ctx.m_cmd && g_wall_climb.m_free_input_cmd == g_ctx.m_cmd->m_command_number &&
+			     !g_air_stuck_owns_cmd && !g_texturebug.m_owns_cmd && !m_fireman_data.owns_cmd &&
+			     !m_auto_bounce_data.m_owns_cmd && !g_les_surf_owns && !aoh_active && !ladder_freelook_active ) {
+				g_ctx.m_cmd->m_forward_move = m_user_forward_move_raw;
+				g_ctx.m_cmd->m_side_move = m_user_side_move_raw;
+			}
 		}
 	}
 }
@@ -2438,7 +2447,7 @@ void n_movement::impl_t::auto_crouch( c_user_cmd* cmd )
 	const bool eb_live     = g_edgebug.m_style_now == 1 ? g_edgebug.donor_live( ) : g_edgebug.m_found;
 	if ( !cmd || !g_ctx.m_local || !g_ctx.m_local->is_alive( ) || !GET_VARIABLE( g_variables.m_auto_crouch, bool ) ||
 	     !g_input.check_input( &GET_VARIABLE( g_variables.m_auto_crouch_key, key_bind_t ) ) || jb_active || g_air_stuck_owns_cmd || g_les_surf_owns || eb_live ||
-	     m_pixelsurf_data.m_in_pixel_surf || ( g_ctx.m_local->get_flags( ) & e_flags::fl_onground ) || mt == move_type_ladder ||
+	     g_wall_climb.caught( cmd ) || m_pixelsurf_data.m_in_pixel_surf || ( g_ctx.m_local->get_flags( ) & e_flags::fl_onground ) || mt == move_type_ladder ||
 	     mt == move_type_noclip || mt == move_type_fly || mt == move_type_observer ) {
 		d = { };
 		return;

@@ -25,6 +25,7 @@ namespace n_wall_climb
 
 		bool m_hit     = false;
 		int m_act_tick = -1000;
+		int m_free_input_cmd = -1;
 
 	private:
 		void show_wall_slope( );

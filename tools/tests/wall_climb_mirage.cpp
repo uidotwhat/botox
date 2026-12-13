@@ -1,0 +1,119 @@
+// Batch adapter for wall_climb_mirage.py. Every prediction comes from a
+// dedicated-server bot. Replaying a prefix lets all bots advance together.
+#include "../../csgo-sdk/hacks/movement/wall_climb_scan.h"
+#include <iostream>
+#include <cstdlib>
+#include <iomanip>
+#include <limits>
+#include <string_view>
+
+using namespace n_wall_climb::advanced;
+
+int main( int argc, char** argv )
+{
+	std::cout << std::setprecision( 9 );
+	std::ios::sync_with_stdio( false );
+	std::cin.tie( nullptr );
+	namespace scan = n_wall_climb::scan;
+	const std::string_view mode = argc > 1 ? argv[ 1 ] : "";
+	if ( mode == "--samples" ) {
+		for ( int disp : { 0, 1 } )
+			for ( int phase = 0; phase < 4; ++phase )
+				scan::airborne( 0, phase * 2, disp, [ & ]( bool duck, bool flip, float speed, float fall, bool stop = false ) {
+					std::cout << disp << ' ' << phase << ' ' << duck << ' ' << flip << ' ' << speed << ' ' << fall << ' ' << stop << '\n';
+					return false;
+				} );
+		return 0;
+	}
+	if ( mode == "--relief" ) {
+		std::cout << launch_relief << '\n';
+		return 0;
+	}
+	float nx, ny, nz, plane, air;
+	int disp, budget, count;
+	while ( std::cin >> nx >> ny >> nz >> plane >> air >> disp >> budget >> count ) {
+		const float length = std::hypot( nx, ny );
+		float vx, vy;
+		const auto read = [ & ] {
+			float x, y, z, vz;
+			int flags, walk;
+			if ( !( std::cin >> x >> y >> z >> vx >> vy >> vz >> flags >> walk ) )
+				std::exit( 2 );
+			const bool duck = ( flags & 2 ) != 0;
+			const double gap = double( x ) * nx + double( y ) * ny + double( z ) * nz - plane -
+			                   16. * ( std::fabs( double( nx ) ) + std::fabs( double( ny ) ) ) + std::min( 0., double( nz ) * ( duck ? 54 : 72 ) );
+			return state_t{ float( gap / length ), -( vx * nx + vy * ny ) / length, ( vy * nx - vx * ny ) / length,
+			                z, vz, duck, bool( flags & 1 ), walk == 1, x, y, walk == 2 };
+		};
+		const auto start = read( );
+		const auto spacing = []( float p ) {
+			return std::nextafter( std::fabs( p ), std::numeric_limits<float>::max( ) ) - std::fabs( p );
+		};
+		const float grid = std::max( { 1.9073486e-6f, spacing( start.x ) * std::fabs( nx / length ), spacing( start.y ) * std::fabs( ny / length ) } );
+		const float friction = start.vz + 6.25f > 0 && start.vz + 6.25f <= 140 ? .25f : 1.f;
+		if ( mode == "--finder" ) {
+			const bool duck = budget != 0, flip = count != 0;
+			const auto input = scan::approach_input( { start.x, start.y, start.z }, { vx, vy, start.vz },
+				{ nx / length, ny / length, 0 }, { nx, ny, nz }, plane, duck ? 54.f : 72.f,
+				scan::stance_lift( duck != flip, duck ), 1.f / 64, -6.25f, air * friction / 64 );
+			std::cout << press( input.start, .5f * grid, duck, input ) << '\n';
+			continue;
+		}
+		if ( mode == "--validate" ) {
+			const auto land = read( );
+			n_wall_climb::database::point_t p{ { start.x, start.y, start.z }, { land.x, land.y, land.z },
+				{ nx, ny, nz }, { 0, bool( budget ) }, plane };
+			std::cout << ( land.walk && land.ground && land.duck == bool( budget ) &&
+			               scan::valid_contact( p, count != 0, ( start.vz - 6.25f ) / 64 ) &&
+			               ( !start.along || start.along * land.along > 0 ) ) << '\n';
+			continue;
+		}
+		input_t in{ start, 1.f / 64, air * friction / 64, grid, start.z - 20, start.duck, bool( disp ), false };
+		if ( mode == "--free" ) {
+			const state_t keys[] = { read( ), read( ) };
+			in.free_move = true;
+			in.planned = true;
+			in.next = { 30.f, false };
+			in.learned = &in.next;
+			bool preserved = true;
+			const auto r = search( in, [ & ]( move_t m, state_t& q ) {
+				preserved &= m.keys && m.into == 0.f;
+				q = keys[ m.duck ];
+				return true;
+			}, []( move_t, state_t& ) { return false; } );
+			if ( !preserved || ( r.valid && !r.move.keys ) )
+				return 4;
+			std::cout << ( r.valid && r.move.duck ) << '\n';
+			continue;
+		}
+		int index = 0;
+		move_t first{}, second{};
+		bool need = false, chain = false;
+		const auto probe = [ & ]( move_t m, state_t& q, bool next ) {
+			if ( index >= budget || need )
+				return false;
+			if ( !next )
+				first = m;
+			if ( index == count ) {
+				need = true;
+				chain = next;
+				second = m;
+				return false;
+			}
+			++index;
+			q = read( );
+			return true;
+		};
+		const auto result = search( in, [ & ]( auto m, auto& q ) { return probe( m, q, false ); },
+		                           [ & ]( auto m, auto& q ) { return probe( m, q, true ); } );
+		if ( index != count )
+			return 3;
+		if ( !need ) {
+			first = result.move;
+			second = result.next;
+			chain = result.setup;
+		}
+		std::cout << ( need ? "probe" : result.landed || result.setup ? "verify" : "miss" )
+		          << ' ' << first.into << ' ' << first.duck << ' ' << chain << ' ' << second.into << ' ' << second.duck << '\n';
+	}
+}

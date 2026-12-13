@@ -17,6 +17,7 @@ bool edge_surf_latched( const c_user_cmd* cmd );
 bool botox_is_ladder_trace( const trace_t& tr ); /* movement.cpp */
 extern bool HITGODA2;
 extern bool HITGODA3;
+extern bool g_les_surf_owns;
 
 // wc2 ( tools/wc_engine/fl_lab.cpp P57 ): a disp lip lands only from the first 1-2 float positions off the face, so the hull is
 // parked flush every air tick ( tb style press ladder ) and caught by the same ladder, or by a pin just over the lip.
@@ -475,7 +476,10 @@ void n_wall_climb::impl_t::show_wall_slope( )
 
 void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 {
-	const bool advanced_on = GET_VARIABLE( g_variables.m_wall_climb_advanced, bool );
+	const bool free_mode = GET_VARIABLE( g_variables.m_wall_climb_free_mode, bool );
+	const bool steering = free_mode && ( g_movement.m_user_forward_move_raw != 0.f || g_movement.m_user_side_move_raw != 0.f );
+	// Key-up must not re-enable the manual mode's walk-to-spot or seam steering.
+	const bool advanced_on = GET_VARIABLE( g_variables.m_wall_climb_advanced, bool ) || free_mode;
 	if ( advanced_on ) {
 		m_steer.valid = m_steer.steer = false;
 		m_holding = false;
@@ -550,7 +554,18 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 	}
 	if ( !key ) {
 		m_holding = false;
+		m_setup_cmd = -1;
 		return;
+	}
+	// Earlier auto-align/strafe passes may already have changed the wish.
+	// Keep the raw axes even when leaving the wall or when no probe succeeds.
+	const bool other_trick = g_air_stuck_holding || HITGODA || HITGODA2 || HITGODA3 || g_texturebug.m_hit ||
+	                         g_texturebug.m_hs_hit || g_edgebug.m_found || edge_surf_latched( cmd ) || g_les_surf_owns;
+	if ( steering && !g_air_stuck_owns_cmd && !other_trick ) {
+		cmd->m_forward_move = g_movement.m_user_forward_move_raw;
+		cmd->m_side_move = g_movement.m_user_side_move_raw;
+		m_free_input_cmd = cmd->m_command_number;
+		m_setup_cmd = -1;
 	}
 	auto* const collideable = local->get_collideable( );
 	if ( !collideable ) {
@@ -768,8 +783,7 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 	}
 	// no yield to a pixel surf latch: wc parks flush, so crease pins come often and a latched ride hung you 27-34 ticks
 	// ( 10-06 22:20 log ). pixel_surf yields to active( ) instead, it runs after wc
-	if ( g_air_stuck_holding || HITGODA || HITGODA2 || HITGODA3 || g_texturebug.m_hit || g_texturebug.m_hs_hit || g_edgebug.m_found ||
-	     edge_surf_latched( cmd ) ) {
+	if ( other_trick ) {
 		botox_dbg_log( "WC YIELD cmd=%d air=%d surf=%d/%d/%d tb=%d/%d eb=%d", cmd->m_command_number, g_air_stuck_holding,
 			HITGODA, HITGODA2, HITGODA3, g_texturebug.m_hit, g_texturebug.m_hs_hit, g_edgebug.m_found );
 		m_holding = false;
@@ -847,7 +861,7 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 	you.m_side_move     = g_movement.m_user_side_move_raw;
 	const bool you_leave = wish_leaves_wall( you, wall_n );
 	const auto normal = position( wall_n );
-	const auto* saved = db_on && !on_ground && !you_leave && !recheck_only ?
+	const auto* saved = db_on && !steering && !on_ground && !you_leave && !recheck_only ?
 		s_spots.approach( position( origin ), position( start_vel ), normal, ipt, start_ducking ) : nullptr;
 
 	n_tick::c_sim_budget budget{ };
@@ -1451,7 +1465,8 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 		const auto state = [ & ]( const c_vector& p, const c_vector& v, bool duck, bool ground ) {
 			const float gap = static_cast< float >( face_gap_d( p, wall_n, wall_tr.m_plane.m_distance, duck ) ) * inv;
 			return advanced::state_t{ gap, -v.m_x * nx - v.m_y * ny, v.m_y * nx - v.m_x * ny, p.m_z, v.m_z,
-			                          duck, ground, local->get_move_type( ) == move_type_walk && ( ground || !pinned( v ) ), p.m_x, p.m_y };
+			                          duck, ground, local->get_move_type( ) == move_type_walk && ( ground || !pinned( v ) ), p.m_x, p.m_y,
+			                          local->get_move_type( ) == move_type_walk && !ground && pinned( v ) };
 		};
 		const auto command = [ & ]( const advanced::move_t& m ) {
 			if ( m.keys || over_lip ) {
@@ -1464,7 +1479,7 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 		const auto spacing = []( float p ) { return std::nextafterf( std::fabsf( p ), FLT_MAX ) - std::fabsf( p ); };
 		const float grid = std::max( { 1.9073486e-6f, spacing( origin.m_x ) * std::fabsf( nx ), spacing( origin.m_y ) * std::fabsf( ny ) } );
 		advanced::input_t input{ state( origin, start_vel, start_ducking, on_ground ), ipt, fr_acc,
-		                         grid, m_jump_hop ? m_ground_z - k_low_ledge : -FLT_MAX, user_duck, disp_wall, on_ground };
+		                         grid, m_jump_hop ? m_ground_z + k_land_above : -FLT_MAX, user_duck, disp_wall, on_ground };
 		input.planned = lip_hint || ( cmd->m_command_number == m_setup_cmd && face_d( wall_n, m_setup_normal ) > 0.9999f );
 		input.next = lip_hint ? lip_hint->move : advanced::move_t{ m_setup_into, m_setup_duck };
 		input.learned = saved ? &saved->move : nullptr;
@@ -1478,6 +1493,9 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 				saved->move.into, saved->move.duck, saved->move.keys );
 		}
 		input.steer = std::fabsf( raw_y * nx - raw_x * ny ) > 1.f;
+		input.free_move = steering;
+		input.half_gravity = std::fabs( pin );
+		input.relaunch = repeat && !over_lip;
 		m_setup_cmd = -1;
 		if ( on_ground ) {
 			const float impulse = sv_jump_impulse ? sv_jump_impulse->get_float( ) : 301.993377f;
@@ -2098,7 +2116,8 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 		}
 		m_wig_cmd = cmd->m_command_number, m_wig_along = along, m_wig_n = wall_n, m_wig_branch = branch;
 	}
-	if ( caught_now )
+	// A two-command catch depends just as much on the first wish.
+	if ( caught_now || m_setup_cmd == cmd->m_command_number + 1 )
 		m_catch_cmd = cmd->m_command_number;
 	if ( catch_kind ) {
 		m_ck_cmd = cmd->m_command_number, m_ck_kind = catch_kind, m_ck_buttons = cmd->m_buttons;

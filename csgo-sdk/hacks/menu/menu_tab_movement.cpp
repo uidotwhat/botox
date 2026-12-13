@@ -897,6 +897,7 @@ void n_menu::impl_t::tab_movement( )
 						ImGui::Label( "wall climb keybind" );
 						ImGui::Keybind( "wall climb key", &GET_VARIABLE( g_variables.m_wall_climb_key, key_bind_t ) );
 						ImGui::Checkbox( "advanced##wcadvanced", &GET_VARIABLE( g_variables.m_wall_climb_advanced, bool ) );
+						ImGui::Checkbox( "free mode##wcfree", &GET_VARIABLE( g_variables.m_wall_climb_free_mode, bool ) );
 						ImGui::Checkbox( "Debug##wcdebug", &GET_VARIABLE( g_variables.m_wall_climb_debug, bool ) );
 						ImGui::Checkbox( "database##wcdb", &GET_VARIABLE( g_variables.m_wall_climb_database, bool ) );
 						if ( GET_VARIABLE( g_variables.m_wall_climb_database, bool ) ) {
@@ -930,7 +931,7 @@ void n_menu::impl_t::tab_movement( )
 									clearing = false;
 							}
 						}
-						if ( GET_VARIABLE( g_variables.m_wall_climb_advanced, bool ) )
+						if ( GET_VARIABLE( g_variables.m_wall_climb_advanced, bool ) || GET_VARIABLE( g_variables.m_wall_climb_free_mode, bool ) )
 							return;
 						ImGui::Checkbox( "prevent slow", &GET_VARIABLE( g_variables.m_wall_climb_prevent_slow, bool ) );
 						ImGui::Checkbox( "crouch catches", &GET_VARIABLE( g_variables.m_wall_climb_duck, bool ) );
