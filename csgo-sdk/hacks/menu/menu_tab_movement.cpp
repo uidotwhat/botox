@@ -896,6 +896,15 @@ void n_menu::impl_t::tab_movement( )
 						ImGui::Label( "wall climb keybind" );
 						ImGui::Keybind( "wall climb key", &GET_VARIABLE( g_variables.m_wall_climb_key, key_bind_t ) );
 						ImGui::Checkbox( "advanced##wcadvanced", &GET_VARIABLE( g_variables.m_wall_climb_advanced, bool ) );
+						ImGui::Checkbox( "database##wcdb", &GET_VARIABLE( g_variables.m_wall_climb_database, bool ) );
+						if ( GET_VARIABLE( g_variables.m_wall_climb_database, bool ) ) {
+							ImGui::Checkbox( "show points##wcdb", &GET_VARIABLE( g_variables.m_wall_climb_show_points, bool ) );
+							if ( GET_VARIABLE( g_variables.m_wall_climb_show_points, bool ) ) {
+								ImGui::ColorEdit4( "point color##wcdb", &GET_VARIABLE( g_variables.m_wall_climb_point_color, c_color ), color_picker_alpha_flags );
+								ImGui::ColorEdit4( "nearest color##wcdb", &GET_VARIABLE( g_variables.m_wall_climb_nearest_color, c_color ), color_picker_alpha_flags );
+								ImGui::SliderFloat( "point size##wcdb", &GET_VARIABLE( g_variables.m_wall_climb_point_size, float ), 3.f, 24.f, "%.0f px" );
+							}
+						}
 						if ( GET_VARIABLE( g_variables.m_wall_climb_advanced, bool ) )
 							return;
 						ImGui::Checkbox( "prevent slow", &GET_VARIABLE( g_variables.m_wall_climb_prevent_slow, bool ) );

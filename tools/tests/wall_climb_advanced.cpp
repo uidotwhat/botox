@@ -1,4 +1,6 @@
 #include "../../csgo-sdk/hacks/movement/wall_climb_advanced.h"
+#include "../../csgo-sdk/hacks/movement/wall_climb_database.h"
+#include <chrono>
 #include <cstdio>
 
 using namespace n_wall_climb::advanced;
@@ -44,7 +46,7 @@ bool sweep( int budget )
 					for ( float width : { .0001f, .001f, .01f } )
 						for ( bool duck_only : { false, true } )
 							for ( float start : { .01f, .03125f, 1.f, 4.f } ) {
-								if ( closing == 0 && start > .08f )
+								if ( closing == 0 && start > 2.f )
 									continue;
 								++total;
 								float dt = 1.f / rate;
@@ -53,7 +55,7 @@ bool sweep( int budget )
 									{ start, closing, along, 0, 290, false, false, true }, dt, 12 * dt, .000061035f, -10, false, false, false
 								};
 								for ( int tick = 0; tick < rate && in.start.z >= 0; ++tick ) {
-									if ( !near_face( in.start.gap, in.start.closing, dt ) ) {
+									if ( !near_face( in.start.gap, in.start.closing, dt, true ) ) {
 										in.start = wall.step( in.start, { 0, false } );
 										continue;
 									}
@@ -96,7 +98,7 @@ bool sweep( int budget )
 
 bool guards( )
 {
-	if ( near_face( 1, 0, 1.f / 64 ) || !near_face( 5, 250, 1.f / 64 ) )
+	if ( near_face( 1, 0, 1.f / 64 ) || !near_face( 5, 250, 1.f / 64 ) || !near_face( 2, 0, 1.f / 64, true ) || near_face( 3, 0, 1.f / 64, true ) )
 		return false;
 	input_t in = { { .002f, 0, 350, 28, -15, false, false, true }, 1.f / 64, 12.f / 64, .00006f, 20, false, false, false };
 	auto none  = []( move_t, state_t& ) { return false; };
@@ -138,13 +140,16 @@ bool guards( )
 	// If the wall disappears below the hull, only the previously
 	// predicted catch can still claim the input, and only after a recheck.
 	for ( bool lands : { false, true } ) {
-		int probes = 0;
-		const auto saved = search( in, [ & ]( move_t m, state_t& q ) {
-			++probes;
-			q = in.start;
-			q.ground = lands && m.duck && m.into == in.next.into;
-			return true;
-		}, none, true );
+		int probes       = 0;
+		const auto saved = search(
+			in,
+			[ & ]( move_t m, state_t& q ) {
+				++probes;
+				q        = in.start;
+				q.ground = lands && m.duck && m.into == in.next.into;
+				return true;
+			},
+			none, true );
 		if ( probes != 1 || saved.valid != lands || saved.landed != lands )
 			return false;
 	}
@@ -162,9 +167,91 @@ bool guards( )
 	return launch.valid && launch.end.vz == 280.f;
 }
 
+bool learning( const std::filesystem::path& dir )
+{
+	using namespace n_wall_climb::database;
+	store_t db;
+	const point_t p{ { 10, 4, 29 }, { 10, 5, 28 }, { 1, 0, 0 }, { .001234567f, true } };
+	pending_t pending{ 42, p };
+	if ( pending.confirmed( 42, true, p.land ) || pending.confirmed( 43, false, p.land ) || pending.confirmed( 44, true, p.land ) ||
+	     pending.confirmed( 43, true, { 10, 5, 0 } ) || !pending.confirmed( 43, true, p.land ) )
+		return false;
+	if ( !db.select( dir, "de_mirage" ) || !db.remember( p ) || !db.save( ) )
+		return false;
+	auto near = p;
+	near.land.y += .25f;
+	db.remember( near );
+	if ( db.entries( ).size( ) != 1 )
+		return false;
+	auto corner   = p;
+	corner.normal = { 0, -1, 0 };
+	db.remember( corner );
+	auto high = p;
+	high.land.z += 8.f;
+	high.start.z += 8.f;
+	db.remember( high );
+	if ( db.entries( ).size( ) != 3 || !db.save( ) || !db.select( dir, "workshop/22/other" ) || !db.entries( ).empty( ) )
+		return false;
+	std::ofstream( dir / "wallclimb/wc_de_mirage.txt", std::ios::app ) << "invalid\n10 4 29 10 5 28 1 0 0 451 0 0\n";
+	store_t reload;
+	reload.select( dir, "de_mirage" );
+	const auto* hit  = reload.nearest( p.start, &p.normal );
+	const auto* turn = reload.nearest( p.start, &corner.normal );
+	const auto* up   = reload.nearest( high.start, &p.normal );
+	if ( reload.entries( ).size( ) != 3 || !hit || !turn || !up || hit->move.into != p.move.into || !hit->move.duck || turn->normal.y != -1 ||
+	     up->land.z != high.land.z || reload.nearest( { 100, 100, 100 }, &p.normal ) )
+		return false;
+	input_t in = { { .002f, 0, 230, 29, -15, false, false, true }, 1.f / 64, 12.f / 64, .00006f, 20, false, false, false };
+	in.learned = &hit->move;
+	auto none  = []( move_t, state_t& ) { return false; };
+	for ( bool exact : { true, false } ) {
+		auto r = search(
+			in,
+			[ & ]( move_t m, state_t& q ) {
+				q        = in.start;
+				q.ground = exact ? m.duck && m.into == p.move.into : m.keys;
+				return true;
+			},
+			none );
+		if ( !r.landed || ( exact ? r.probes != 1 : !r.move.keys ) )
+			return false;
+		std::printf( "%s: %d probes\n", exact ? "saved catch" : "stale catch fallback", r.probes );
+	}
+	// A repeat approach reaches the recorded offset one tick later. The
+	// move may only be sent if the preview succeeds from the new offset.
+	in.learned_gap     = .0013f;
+	in.start.gap       = .03125f;
+	const float target = press( in.start, in.learned_gap, false, in );
+	float first        = 0.f;
+	for ( bool reaches : { true, false } ) {
+		auto r = search(
+			in,
+			[ & ]( move_t m, state_t& q ) {
+				q     = in.start;
+				first = m.into;
+				return true;
+			},
+			[ & ]( move_t m, state_t& q ) {
+				q        = in.start;
+				q.ground = reaches && first == target && m.duck && m.into == p.move.into;
+				return true;
+			} );
+		if ( r.setup != reaches || ( reaches && ( r.move.into != target || r.next.into != p.move.into || r.probes > 10 ) ) )
+			return false;
+	}
+	return true;
+}
+
 int main( )
 {
 	bool ok = guards( );
+	const auto dir =
+		std::filesystem::temp_directory_path( ) / ( "wc-test-" + std::to_string( std::chrono::steady_clock::now( ).time_since_epoch( ).count( ) ) );
+	if ( !std::filesystem::create_directory( dir ) )
+		return 1;
+	ok &= learning( dir );
+	std::filesystem::remove_all( dir );
+	std::printf( "guards and database: %s\n", ok ? "ok" : "failed" );
 	ok &= sweep( 12 );
 	ok &= sweep( 64 );
 	return ok ? 0 : 1;

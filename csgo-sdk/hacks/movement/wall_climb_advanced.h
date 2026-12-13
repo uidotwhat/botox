@@ -10,6 +10,7 @@ namespace n_wall_climb::advanced
 	struct state_t {
 		float gap, closing, along, z, vz;
 		bool duck, ground, walk;
+		float x = 0.f, y = 0.f;
 		float speed( ) const { return std::hypot( closing, along ); }
 	};
 	struct move_t {
@@ -23,6 +24,9 @@ namespace n_wall_climb::advanced
 		float min_launch = 100.f;
 		bool planned = false;
 		move_t next{ };
+		const move_t* learned = nullptr;
+		float learned_gap = -1.f;
+		bool steer = false;
 	};
 	struct result_t {
 		move_t move{ };
@@ -33,10 +37,11 @@ namespace n_wall_climb::advanced
 		move_t next{ };
 	};
 
-	inline bool near_face( float gap, float closing, float dt )
+	inline bool near_face( float gap, float closing, float dt, bool pressing = false )
 	{
-		// No pull toward a parallel wall on the other side of a passage.
-		return gap >= -0.05f && gap <= 0.08f + std::max( 0.f, closing ) * dt * 2.f;
+		// Allow a short approach from rest only on a deliberate press.
+		const float reach = pressing ? 2.f : 0.08f;
+		return gap >= -0.05f && gap <= reach + std::max( 0.f, closing ) * dt * 2.f;
 	}
 
 	inline bool can_land( const input_t& in, const state_t& q )
@@ -70,7 +75,7 @@ namespace n_wall_climb::advanced
 		int unique = 0;
 		float best_cost = 0.f;
 		bool done = false;
-		const auto test = [ & ]( move_t m, state_t* measured = nullptr ) {
+		const auto test = [ & ]( move_t m, state_t* measured = nullptr, bool catch_only = false ) {
 			if ( done )
 				return;
 			for ( int i = 0; i < unique; ++i )
@@ -96,7 +101,7 @@ namespace n_wall_climb::advanced
 				     ( q.z <= best.end.z + 0.5f && std::fabs( q.along ) <= std::fabs( best.end.along ) + 0.01f ) ) )
 					return;
 			} else {
-				if ( best.landed || best.setup || m.duck != in.duck || q.gap < -in.ulp || ( in.jump && q.vz < in.min_launch ) )
+				if ( catch_only || best.landed || best.setup || m.duck != in.duck || q.gap < -in.ulp || ( in.jump && q.vz < in.min_launch ) )
 					return;
 				const float loss = std::max( 0.f, std::fabs( s.along ) - std::fabs( q.along ) );
 				if ( std::fabs( s.along ) > 2.f && q.along * s.along <= 0.f )
@@ -104,6 +109,8 @@ namespace n_wall_climb::advanced
 				float cost = std::fabs( q.gap - margin ) + loss * in.dt + 0.25f * std::fabs( q.closing ) * in.dt;
 				if ( !in.displacement && q.gap < margin * 0.5f )
 					cost += 0.01f;
+				if ( m.keys && in.steer && q.gap <= std::max( s.gap, margin ) + in.ulp )
+					cost -= 0.015f;
 				if ( best.valid && cost >= best_cost )
 					return;
 				best_cost = cost;
@@ -116,9 +123,17 @@ namespace n_wall_climb::advanced
 		};
 
 		if ( in.planned && !in.jump )
-			test( in.next );
-		if ( recheck_only )
+			test( in.next, nullptr, true );
+		if ( recheck_only || best.landed )
 			return best.landed ? best : result_t{ };
+		if ( catching && in.learned ) {
+			test( *in.learned, nullptr, true );
+			if ( best.landed )
+				return best;
+		}
+		// A missed hint must not remove a normal search candidate (including
+		// the coast measurement used for angled faces).
+		unique = 0;
 		test( { 0.f, in.duck, true } );
 		state_t coast[ 2 ]{ };
 		test( { 0.f, in.duck }, &coast[ 0 ] );
@@ -152,8 +167,9 @@ namespace n_wall_climb::advanced
 
 		// Try a few two-tick catches before spending the budget on fine
 		// presses. Re-run the first move for each independent second step.
-		const auto setup = [ & ]( const move_t& a ) {
-			for ( bool duck : { in.duck, !in.duck } ) {
+		const auto setup = [ & ]( const move_t& a, const move_t* second = nullptr ) {
+			for ( int i = 0; i < ( second ? 1 : 2 ); ++i ) {
+				const bool duck = i ? !in.duck : in.duck;
 				state_t q{ }, end{ };
 				if ( best.probes + 2 > limit || !predict( a, q ) ) {
 					done = true;
@@ -163,7 +179,7 @@ namespace n_wall_climb::advanced
 				if ( !q.walk || q.ground || q.duck != in.duck || q.gap < -in.ulp ||
 				     ( std::fabs( s.along ) > 2.f && s.along * q.along <= 0.f ) )
 					break;
-				const move_t b{ press( q, 0.5f * in.ulp, duck, in ), duck };
+				const move_t b = second ? *second : move_t{ press( q, 0.5f * in.ulp, duck, in ), duck };
 				if ( !preview( b, end ) ) {
 					done = true;
 					break;
@@ -172,12 +188,20 @@ namespace n_wall_climb::advanced
 				if ( can_land( in, end ) ) {
 					best.move = a;
 					best.end = q;
+					best.valid = true;
 					best.setup = true;
 					best.next = b;
 					break;
 				}
 			}
 		};
+		// Recreate the saved approach distance using this tick's velocity.
+		// Only align if the next step from that position actually catches.
+		if ( !done && in.learned && !in.learned->keys && in.learned_gap >= 0.f && in.learned_gap <= 2.f ) {
+			setup( { press( s, in.learned_gap, in.duck, in ), in.duck }, in.learned );
+			if ( best.setup )
+				return best;
+		}
 		if ( !done && best.valid && s.vz <= 35.f ) {
 			const move_t first = best.move;
 			setup( first );
@@ -185,12 +209,14 @@ namespace n_wall_climb::advanced
 		for ( float gap : { 0.f, in.ulp, -in.ulp, 0.03125f } )
 			for ( int pass : { 0, 1 } )
 				aim( pass, gap );
-		if ( best.landed )
+		if ( best.landed || best.setup )
 			return best;
-		if ( !done && !best.setup && best.valid && s.vz <= 35.f ) {
+		if ( !done && best.valid && s.vz <= 35.f ) {
 			setup( { press( s, in.ulp, in.duck, in ), in.duck } );
 			if ( !done && !best.setup )
 				setup( { 0.f, in.duck } );
+			if ( best.setup )
+				return best;
 		}
 
 		const float unit = 0.03125f / ( in.accel * in.dt );
