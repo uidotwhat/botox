@@ -81,6 +81,34 @@ The extra Mid grid replays the reported rectangle with 12,288 standing approache
 
 A line trace six units above each candidate rejects caps and unrelated faces for display and learning. Checking the saved Mid section rejected all nine cap entries and kept all 16 lower entries. The dense finder replay kept 13 trials at A- and four at B after excluding nine B cap contacts. The coarse sweep at C still missed the recorded precise approach. No local points were erased.
 
+## Free Mode crossings, Mid alignment and Ticket scans
+
+```powershell
+python -B -u tools/tests/wall_climb_mirage.py --crossings
+python -B -u tools/tests/wall_climb_mirage.py --angled --budget 24
+python -B -u tools/tests/wall_climb_mirage.py --mid-approach --budget 10
+python -B -u tools/tests/wall_climb_mirage.py --ticket-2058 --budget 10 --steer
+python -B -u tools/tests/wall_climb_mirage.py --ticket-scan
+```
+
+The two angled walls share a catch near Z −175. The reported Z coordinates locate the areas. These tests start in the air with one command before the attempted catch. The server must register a landing and then an upward jump. Both must retain at least 99% of the starting velocity along the wall in the original direction.
+
+| Center X | Tight crossings at 250–280 units/s | Wide passes at 236–266 units/s |
+|---|---:|---:|
+| −493.11 | 500/500 | 297/500 |
+| −109.29 | 0/500 | 240/500 |
+| −111.11 | 500/500 | untested |
+
+The tight test varies the crossing position along the wall by ±0.2 units, height by ±0.85 and wall clearance from .002 to .032 units. Both travel directions use diagonal Free Mode input. The wider test varies position by ±16 with a .0308–.032 clearance. These use 12 and 24 probes respectively. The −111.11 crossing is a separate test centered 1.82 units toward decreasing X from −109.29. The controller does not move the start or redirect the player across this gap. At 280 units/s a 1% trim for one 64 Hz tick changes travel by only .044 units.
+
+For automatic alignment, enable Advanced, Free Mode and the wallclimb database. Approach Mid from above, moving toward decreasing Y while holding forward into the wall. The controller uses a saved point when available. On stock de_mirage it can also guide toward (−911.254, −269.596, −56.815) if lookup fails. It still checks for a predicted landing. The hint does not create a marker. Deliberate strafe or outward input takes priority over alignment.
+
+The Mid test used an empty test database, starting near Y −244.18 ±1.5 with 119–129 units/s along the wall. It varied initial clearance and velocity while controlling the vertical arrival within .01 units. All 500 runs landed and jumped. This checks an approach from above. It does not establish a jump from Z −103.91, the ground or the nearby headbounce.
+
+At Ticket near Y −2058.09 the adapter supplied a lower target at (−1456.003051, −2058). Of 500 starts, seven bots were pinned before the first controlled command. All 493 remaining approaches landed and jumped. This exercises a single foothold.
+
+The Ticket scanner test replays the extra standing hull samples for two recorded rectangles. It tries four small offsets at each height and retries a failed takeoff with a stronger release. The first rectangle had 26,344 initial trials and 126 accepted landings. The second had 21,756 and 123. Both found heights near −213, −164 and −113 at Y −2058 on the first scan. Repeating the first rectangle added zero coordinates and lost zero. The test compares server landing sets before client database merging. It cannot certify complete coverage on other walls. The extra probes can increase scan time.
+
 ## Earlier baseline
 
 Tested with SteamCMD build 12426148, version 1.38.8.1. The server and local client Mirage files had SHA256 `1b5ba30d9757cbab1b9f49a04dac7dd59d995f27959bea28c64854ac8ad07aac`.

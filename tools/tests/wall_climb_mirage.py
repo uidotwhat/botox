@@ -349,7 +349,7 @@ def runup(lab, site, count=500):
         yield Case(job, (nx, ny, 0., plane if site else 1439.99866, 12, int(not site)), yaw, 240 if site else 0)
 
 
-def ticket(count=500):
+def ticket(count=500, center_y=POINTS[0][1]):
     # Seven air ticks to line up from the reported Y with the logged landing.
     import random
     rng = random.Random(4763)
@@ -358,12 +358,12 @@ def ticket(count=500):
         z = -213.5 + rng.uniform(-.45, .45)
         ticks = 8
         start = z - (vz + 12.5 * (ticks - 2) / 2) * ticks / 64
-        seed = (-1456 - rng.uniform(.0025, .033), POINTS[0][1] + rng.uniform(-.35, .35), start)
+        seed = (-1456 - rng.uniform(.0025, .033), center_y + rng.uniform(-.35, .35), start)
         job = Job("", seed, (0, 0, vz + 12.5 * (ticks - 1)), [Cmd()])
         yield Case(job, (-1, 0, 0, 1439.99866, 12, 1), 0, 0)
 
 
-def report(lab, inputs, budget, driver, origin, relief, steer=False, target=None, steps=1, oblique=False):
+def report(lab, inputs, budget, driver, origin, relief, steer=False, target=None, steps=1, oblique=False, mid=False):
     counts = Counter(seeds=len(inputs))
     active = []
     for case, states in zip(inputs, play(lab, [c.job for c in inputs]), strict=True):
@@ -381,6 +381,8 @@ def report(lab, inputs, budget, driver, origin, relief, steer=False, target=None
     mode = "--align-steer" if target and steer else "--align" if target else "--steer" if steer else ""
     if oblique:
         mode = "--oblique"
+    if mid:
+        mode = "--mid"
     while active:
         lines = []
         for c in active:
@@ -444,17 +446,19 @@ def report(lab, inputs, budget, driver, origin, relief, steer=False, target=None
             head = len(states) == 4 and states[0].vz > 18.75 and abs(states[1].vz + 6.25) < .1
             verified.append((case, land, head))
     score(lab, verified, counts, origin)
+    return counts
 
 
-# Collision planes from the two Free Mode reports. Site 1 uses the
+# Collision planes from the Free Mode reports. Site 1 uses the
 # recorded wall catch, about 25 units along the face from the headbounce.
 FACES = [
     ((-493.11, -541.42, -205.36), (-.020824166, -.999783158, 0., 535.213806, 12, 0), -175., 246),
     ((-911.254028, -269.596161, -56.8146362), (.999950051, -.00999950059, 0., -924.673889, 12, 1), -56.8146362, 110),
+    ((-109.29, -537.73, -150.62), (.0277670678, -.999614418, 0., 518.0224, 12, 0), -175., 246),
 ]
 
 
-def approaches(site, narrow=False, count=500):
+def approaches(site, narrow=False, count=500, crossing_offset=None):
     import random
     rng = random.Random(2112)
     point, plane, height, speed = FACES[site]
@@ -462,12 +466,16 @@ def approaches(site, narrow=False, count=500):
     tangent = (-ny, nx)
     yaw = math.degrees(math.atan2(-ny, -nx))
     dz, span = (.012, .02) if narrow else (.85, 16.)
+    min_gap = .0308
+    if crossing_offset is not None:
+        point = shift(point, tangent, crossing_offset)
+        speed, span, min_gap = 260, .2, .002
     for i in range(count):
         along = (speed + i % 31 - 10) * (-1 if i % 2 else 1)
         vz = rng.uniform(-420, -275)
         z = height + rng.uniform(-dz, dz)
         p = shift(point, tangent, rng.uniform(-span, span) - 2*along/64, z - point[2] - 2*vz/64)
-        gap = rng.uniform(.0308, .032)
+        gap = rng.uniform(min_gap, .032)
         seed = shift(p, (nx, ny), offset + 16*(abs(nx)+abs(ny)) + gap - dot(p, (nx, ny)))
         v = (along * tangent[0], along * tangent[1], vz + 12.5)
         yield Case(Job("", seed, v, [Cmd(yaw=yaw)], duck_speed=8), plane, yaw, along)
@@ -541,6 +549,75 @@ def repeat_grid(lab, driver, relief):
         previous = points
 
 
+def ticket_scan(lab, driver):
+    # Both original rectangles, plus a repeat of the first one.
+    a = (-1439.96875, -2015.573, -73.8885956, -1439.96875, -2086.809082, -250.653595)
+    b = (-1439.96875, -2018.81677, -98.9721222, -1439.96875, -2089.646484, -244.804230)
+    first = None
+    for corners in (a, b, a):
+        line = " ".join(map(str, [*corners, -1, 0, 0]))
+        targets = [tuple(map(float, s.split())) for s in drive(driver, "--standing", [line])]
+        walls = lab.trace([((x-21, y, z), (x-11, y, z), False) for x, y, z in targets])
+        jobs, ids = [], []
+        for i, ((x, y, z), (f, e, n, solid)) in enumerate(zip(targets, walls, strict=True)):
+            if solid or f >= 1 or n[0] > -.95:
+                continue
+            for g in (0, 1, 2, -1):
+                seed = (e[0] - .03125/n[0] - g/8192 - .002, y, z + 296/64)
+                cmds = [Cmd(), Cmd(.002*4096/12), Cmd(-8, 0, IN_JUMP)]
+                jobs.append(Job("", seed, (0, 0, -135.5), cmds, ticks=3, duck_speed=8))
+                ids.append(i)
+        hits = {}
+        pending = list(zip(ids, jobs, strict=True))
+        for release in (-8, -18, -32):
+            if not pending:
+                break
+            batch = [replace(j, cmds=j.cmds[:2] + [Cmd(release, 0, IN_JUMP)]) for i, j in pending]
+            retry = []
+            for (i, job), (s, land, launch) in zip(pending, play(lab, batch), strict=True):
+                if (s.on_ground or s.stuck or abs(s.vz+148) > 5 or not land.on_ground or
+                        abs(land.o[2]-targets[i][2]) > 2):
+                    continue
+                if launch.on_ground or launch.vz <= 100 or launch.o[2] <= land.o[2]:
+                    retry.append((i, job))
+                    continue
+                hits.setdefault(i, land)
+            pending = retry
+        template = Case(None, (-1, 0, 0, 1440, 12, 1), 0, 0)
+        points = score(lab, [(template, l, False) for l in hits.values()], Counter(seeds=len(jobs)),
+                       (-1456.03, -2058.09, -188.36), markers=True)
+        heights = sorted({round(z) for x, y, z in points if abs(y+2058.09) < .5})
+        print("Ticket near Y -2058", heights, flush=True)
+        if not all(any(abs(z-rung) <= 1 for z in heights) for rung in (-213, -164, -113)):
+            raise RuntimeError("Missing Ticket height")
+        if first is None:
+            first = points
+        elif corners == a:
+            print("new on repeat", len(points-first), "missing on repeat", len(first-points), flush=True)
+            if points != first:
+                raise RuntimeError("The repeated Ticket scan produced different landings")
+
+
+def mid_approach(count, ticks=16):
+    # Begin above the contact at the reported Y. Vary lateral offset,
+    # approach velocity and gap, holding the vertical arrival phase fixed.
+    import random
+    rng = random.Random(243)
+    point, plane, height, _ = FACES[1]
+    nx, ny, _, offset, *_ = plane
+    yaw = math.degrees(math.atan2(-ny, -nx))
+    for _ in range(count):
+        vz = rng.uniform(-210, -185)
+        z = height + rng.uniform(-.01, .01)
+        start = z - (vz + 12.5*(ticks-2)/2)*ticks/64
+        p = (point[0], -244.18 + rng.uniform(-1.5, 1.5), start)
+        gap = rng.uniform(.005, .032)
+        seed = shift(p, (nx, ny), offset + 16*(abs(nx)+abs(ny)) + gap - dot(p, (nx, ny)))
+        sp = rng.uniform(-129, -119)
+        job = Job("", seed, (-ny*sp, nx*sp, vz+12.5*(ticks-1)), [Cmd(yaw=yaw)], duck_speed=8)
+        yield Case(job, plane, yaw, sp)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--dense", action="store_true")
@@ -550,17 +627,21 @@ def main():
     mode.add_argument("--free", action="store_true")
     mode.add_argument("--passes", action="store_true")
     mode.add_argument("--ticket", action="store_true")
+    mode.add_argument("--ticket-2058", action="store_true")
+    mode.add_argument("--crossings", action="store_true")
     mode.add_argument("--angled", action="store_true")
     mode.add_argument("--head-jump", action="store_true")
     mode.add_argument("--repeat-grid", action="store_true")
+    mode.add_argument("--ticket-scan", action="store_true")
+    mode.add_argument("--mid-approach", action="store_true")
     mode.add_argument("--ground-profile", action="store_true")
     mode.add_argument("--runup", type=int, choices=[0, 1, 2])
-    parser.add_argument("--count", type=int, default=500, help="starts per site for --runup")
+    parser.add_argument("--count", type=int, default=500, help="starts per runup, crossing, Ticket or Mid approach")
     parser.add_argument("--steps", type=int, choices=range(1, 13), default=1)
     parser.add_argument("--steer", action="store_true")
     parser.add_argument("--neutral", action="store_true")
     parser.add_argument("--sites", nargs="+", choices=list(SITES), default=list(SITES))
-    parser.add_argument("--budget", type=int, choices=[10, 12, 64], default=12)
+    parser.add_argument("--budget", type=int, choices=[10, 12, 24, 64], default=12)
     parser.add_argument("--driver", type=Path, default=LAB / "wall_climb_mirage.exe")
     args = parser.parse_args()
     relief = 0 if args.neutral else float(drive(args.driver, "--relief", [])[0])
@@ -579,6 +660,27 @@ def main():
         lab.cvar(f"host_timescale {lab.timescale:g}")
         lab.cvar("sv_airaccelerate 12")
         lab.cvar("sv_gravity 800")
+        if args.ticket_scan:
+            ticket_scan(lab, args.driver)
+            return
+        if args.ticket_2058:
+            origin = (-1456.03, -2058.09, -188.36)
+            report(lab, list(ticket(args.count, origin[1])), args.budget, args.driver, origin, relief,
+                   args.steer, (-1456.003051, -2058.), 8)
+            return
+        if args.crossings:
+            for site, offset in ((0, 0.), (2, 0.), (2, -1.82)):
+                point = FACES[site][0]
+                print(point, "along offset", offset, flush=True)
+                counts = report(lab, list(approaches(site, count=args.count, crossing_offset=offset)),
+                                args.budget, args.driver, point, relief, oblique=True)
+                if (site == 0 or offset != 0.) and counts["running"] != args.count:
+                    raise RuntimeError("Missed a previously verified running catch")
+            return
+        if args.mid_approach:
+            report(lab, list(mid_approach(args.count)), args.budget, args.driver, FACES[1][0], relief,
+                   steps=17, mid=True)
+            return
         if args.repeat_grid:
             repeat_grid(lab, args.driver, relief)
             return
@@ -586,7 +688,7 @@ def main():
             head_jumps(lab)
             return
         if args.angled:
-            for site, narrow in ((0, False), (1, False), (1, True)):
+            for site, narrow in ((0, False), (2, False), (1, False), (1, True)):
                 point = FACES[site][0]
                 print(point, "narrow" if narrow else "wide", flush=True)
                 report(lab, list(approaches(site, narrow)), args.budget, args.driver, point, relief, oblique=True)
@@ -603,7 +705,7 @@ def main():
                 ground_profile(lab, site)
             return
         if args.ticket:
-            report(lab, list(ticket()), args.budget, args.driver, POINTS[0], relief, args.steer,
+            report(lab, list(ticket(args.count)), args.budget, args.driver, POINTS[0], relief, args.steer,
                    (-1456.001953125, -2040.73877), 8)
             return
         if args.passes:

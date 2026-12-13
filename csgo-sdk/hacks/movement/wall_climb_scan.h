@@ -193,6 +193,12 @@ namespace n_wall_climb::scan
 			const auto q = p + along * ds + up * dz;
 			return contains( q ) ? q : p;
 		}
+		pos_t standing_sample( pos_t p ) const
+		{
+			const float lateral = p.dot( along );
+			const auto q = p + along * ( 2.f * std::round( lateral * .5f ) - lateral ) + up * ( std::round( p.z ) - p.z );
+			return contains( q ) ? q : p;
+		}
 		bool contains( pos_t p ) const
 		{
 			const auto d  = p - first;

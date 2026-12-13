@@ -16,7 +16,7 @@ int main( int argc, char** argv )
 	std::cin.tie( nullptr );
 	namespace scan = n_wall_climb::scan;
 	const std::string_view mode = argc > 1 ? argv[ 1 ] : "";
-	if ( mode == "--grid" ) {
+	if ( mode == "--grid" || mode == "--standing" ) {
 		scan::region_t region;
 		scan::pos_t first{}, second{}, normal{};
 		if ( !( std::cin >> first.x >> first.y >> first.z >> second.x >> second.y >> second.z >> normal.x >> normal.y >> normal.z ) )
@@ -28,8 +28,8 @@ int main( int argc, char** argv )
 		while ( region.busy ) {
 			const int row = region.cursor % region.rows;
 			const auto cell = region.next( );
-			if ( row % 2 == 0 ) {
-				const auto target = region.anchored( cell );
+			if ( mode == "--standing" || row % 2 == 0 ) {
+				const auto target = mode == "--standing" ? region.standing_sample( cell ) : region.anchored( cell );
 				std::cout << target.x << ' ' << target.y << ' ' << target.z << '\n';
 			}
 		}
@@ -96,7 +96,7 @@ int main( int argc, char** argv )
 			in.user_into = 420.f;
 			in.user_along = 160.f;
 		}
-		if ( mode == "--steer" || mode == "--align-steer" ) {
+		if ( mode == "--steer" || mode == "--align-steer" || mode == "--mid" ) {
 			in.free_move = true;
 			in.user_into = 450.f;
 		}
@@ -107,6 +107,19 @@ int main( int argc, char** argv )
 			in.align = true;
 			in.target_side = ( nx * ( ty - start.y ) - ny * ( tx - start.x ) ) / length;
 			in.target_gap = start.gap + ( nx * ( tx - start.x ) + ny * ( ty - start.y ) ) / length;
+			in.approach = std::fabs( in.target_side ) > 2.f || std::fabs( start.along ) > 18.f || in.slope > .001f;
+		}
+		if ( mode == "--mid" && !start.ground ) {
+			static n_wall_climb::database::store_t db;
+			db.select( "build/mirage-lab/test-inputs", "de_mirage" );
+			const scan::pos_t pos{ start.x, start.y, start.z };
+			if ( auto* p = db.vertical_target( pos, { nx, ny, nz }, -48.f, start.vz, 800.f, start.along ) ) {
+				const auto d = p->land - pos;
+				in.align = in.approach = true;
+				in.target_height = d.z;
+				in.target_side = ( nx * d.y - ny * d.x ) / length;
+				in.target_gap = start.gap + ( nx * d.x + ny * d.y ) / length;
+			}
 		}
 		if ( mode == "--free" ) {
 			const state_t keys[] = { read( ), read( ) };

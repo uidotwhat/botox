@@ -175,23 +175,45 @@ namespace n_wall_climb::database
 
 		// Use a confirmed foothold on this face for a slow vertical approach.
 		// Stay on this rung until the player has jumped from it.
-		const point_t* vertical_target( pos_t origin, pos_t normal, float ground_z ) const
+		const point_t* vertical_target( pos_t origin, pos_t normal, float ground_z, float vz = 0.f, float gravity = 800.f, float along = 0.f ) const
 		{
 			const point_t* best = nullptr;
 			float score = 1.e9f;
-			for ( const auto& p : points ) {
-				if ( !p.usable( ) || p.source == source_t::legacy || normal.dot( p.normal ) < .9999f || p.land.z <= ground_z + 2.f )
-					continue;
+			const auto consider = [ & ]( const point_t& p ) {
+				if ( !p.usable( ) || p.source == source_t::legacy || normal.dot( p.normal ) < .999f )
+					return;
 				const auto d = p.land - origin;
 				const float lateral = normal.x * d.y - normal.y * d.x;
-				if ( std::fabs( lateral ) > 4.f || std::fabs( d.x * normal.x + d.y * normal.y ) > 2.f ||
-				     d.z < -36.f || d.z > 65.f )
-					continue;
-				const float cost = std::fabs( lateral ) + .1f * std::fabs( d.z );
+				if ( p.land.z <= ground_z + 2.f && !( ground_z > p.land.z + 4.f && vz < 0.f && d.z <= 0.f ) )
+					return;
+				if ( std::fabs( along ) > 32.f && lateral * along <= 0.f )
+					return;
+				if ( std::fabs( lateral ) > 32.f || std::fabs( d.x * normal.x + d.y * normal.y ) > 2.f ||
+				     d.z < -64.f || d.z > 65.f )
+					return;
+				if ( std::fabs( lateral ) > 4.f ) {
+					// Only start a long correction when the ballistic arc
+					// leaves enough time to arrive before descending past it.
+					const float disc = vz * vz - 2.f * gravity * ( d.z - 9.f );
+					const float speed = std::max( 29.f, std::fabs( along ) );
+					if ( gravity <= 0.f || disc < 0.f || ( vz + std::sqrt( disc ) ) * speed < gravity * std::fabs( lateral ) )
+						return;
+				}
+				const float cost = std::fabs( lateral ) + .1f * std::fabs( d.z ) + ( d.z > 0.f && vz < 0.f ? 12.f : 0.f );
 				if ( cost < score ) {
 					score = cost;
 					best = &p;
 				}
+			};
+			for ( const auto& p : points )
+				consider( p );
+			// A stock Mirage running contact reproduced on the dedicated
+			// server. Use as an approach hint only, never add a marker or
+			// skip prediction when a local scan missed the narrow seam.
+			if ( !best && map == "de_mirage" ) {
+				static const point_t mid{ { -911.214966f, -265.690094f, -54.40448f }, { -911.254028f, -269.596161f, -56.8146362f },
+				                          { .999950051f, -.00999950059f, 0.f }, { .676606f, false }, -924.673889f, source_t::scan };
+				consider( mid );
 			}
 			return best;
 		}

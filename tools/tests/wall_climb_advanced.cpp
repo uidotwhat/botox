@@ -308,7 +308,8 @@ bool regions( )
 			int visits = 0;
 			while ( box.busy ) {
 				last = box.next( );
-				if ( !box.contains( last ) || !box.contains( box.anchored( last ) ) || ++visits > box.total( ) ||
+				if ( !box.contains( last ) || !box.contains( box.anchored( last ) ) || !box.contains( box.standing_sample( last ) ) ||
+				     ++visits > box.total( ) ||
 				     std::fabs( ( last - origin ).dot( normal ) ) > .0001f )
 					return false;
 				point_t p{ last, last + pos_t{ normal.x, normal.y, 0 } * 20.f, normal, { }, origin.dot( normal ) };
@@ -497,6 +498,12 @@ bool learning( const std::filesystem::path& dir )
 	std::ofstream( dir / "wallclimb/wc_de_mirage.txt", std::ios::app ) << "invalid\n10 4 29 10 5 28 1 0 0 451 0 0\n";
 	store_t reload;
 	reload.select( dir, "de_mirage" );
+	const pos_t mid_start{ -910.97f, -244.18f, -31.f }, mid_normal{ .999950051f, -.0099995f, 0 };
+	if ( !reload.vertical_target( mid_start, mid_normal, -48.f, -8.f, 800.f, -125.f ) ||
+	     reload.vertical_target( mid_start, mid_normal, -48.f, -8.f, 800.f, 125.f ) ||
+	     reload.vertical_target( mid_start, mid_normal, -48.f, -8.f, 800.f, 0.f ) ||
+	     db.vertical_target( mid_start, mid_normal, -48.f, -8.f, 800.f, -125.f ) )
+		return false;
 	reload.check_support( []( auto, auto ) { return true; } );
 	if ( reload.nearest( p.land ) || reload.vertical_target( p.start, p.normal, 20 ) )
 		return false;

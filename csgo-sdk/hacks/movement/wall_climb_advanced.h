@@ -40,6 +40,8 @@ namespace n_wall_climb::advanced
 		float user_into = 0.f, user_along = 0.f;
 		bool align = false;
 		float target_side = 0.f, target_gap = 0.f;
+		bool approach = false;
+		float target_height = 0.f;
 	};
 	struct result_t {
 		move_t move{ };
@@ -65,7 +67,7 @@ namespace n_wall_climb::advanced
 		// velocity. Reject stops and reversals on a running pass.
 		// During a slow correction, a stance change can ground and stop
 		// the hull on the edge before reaching the saved foothold.
-		if ( in.align && std::fabs( in.start.along ) <= 18.f )
+		if ( in.align && std::fabs( in.start.along ) <= ( in.approach ? 32.f : 18.f ) )
 			return std::fabs( in.target_side ) <= .125f || std::fabs( in.start.along ) <= 2.f || q.along * in.start.along > 0.f;
 		return std::fabs( in.start.along ) <= 2.f || ( q.along * in.start.along > 0.f &&
 		       ( std::fabs( in.start.along ) < 200.f || std::fabs( q.along ) >= .99f * std::fabs( in.start.along ) ) );
@@ -74,7 +76,10 @@ namespace n_wall_climb::advanced
 	inline bool side_request( const input_t& in )
 	{
 		// Looking slightly off-normal while holding forward is common.
-		return std::fabs( in.user_along ) > std::max( 1.f, .03f * in.user_into );
+		// Near a vertical wall a few degrees of yaw produces a lateral
+		// component even with only forward held. Keep actual strafe keys free.
+		const float tolerance = in.displacement && std::fabs( in.start.along ) <= 32.f ? .1f : .03f;
+		return std::fabs( in.user_along ) > std::max( 1.f, tolerance * in.user_into );
 	}
 
 	inline bool manual_steer( const input_t& in )
@@ -120,8 +125,20 @@ namespace n_wall_climb::advanced
 		const bool manual = manual_steer( in );
 		const bool inward_pass = manual && in.user_into > 1.f && std::fabs( in.user_along ) <= .5f * in.user_into &&
 		                         std::fabs( s.along ) >= 65.f && ( catching || ( in.jump && in.relaunch ) );
-		const bool align = in.align && !in.jump && !side_request( in ) && std::fabs( s.along ) <= 18.f;
-		const float desired = align ? std::clamp( in.target_side / in.dt, -16.f, 16.f ) : 0.f;
+		const bool align = in.align && !in.jump && !side_request( in ) && std::fabs( s.along ) <= ( in.approach ? 165.f : 18.f );
+		const float cap = in.approach ? std::max( 29.f, std::fabs( s.along ) ) : 16.f;
+		float desired = align ? std::clamp( in.target_side / in.dt, -cap, cap ) : 0.f;
+		if ( align && in.approach && std::fabs( s.along ) > 32.f && in.half_gravity > 0.f ) {
+			// A moving approach cannot brake to zero in a single air tick.
+			// Reach the saved horizontal coordinate on the descending tick.
+			const float gravity = 2.f * in.half_gravity / in.dt;
+			const float disc = s.vz * s.vz - 2.f * gravity * in.target_height;
+			if ( disc >= 0.f ) {
+				const float ticks = std::round( ( s.vz + std::sqrt( disc ) ) / ( 2.f * in.half_gravity ) );
+				if ( ticks > 1.f )
+					desired = std::clamp( in.target_side / ( ticks * in.dt ), -cap, cap );
+			}
+		}
 		const int limit = catching ? 64 : ( in.jump ? 24 : 10 );
 		result_t best;
 		move_t tried[ 64 ];
@@ -227,8 +244,21 @@ namespace n_wall_climb::advanced
 		if ( align ) {
 			// Aim at the recorded hull origin, independent of which triangle
 			// supplied the current trace. Only a predicted landing can win.
-			const float side = ( desired - s.along ) / ( in.accel * ( in.duck ? .34f : 1.f ) );
-			test( { press( s, in.target_gap, in.duck, in ), in.duck, false, std::clamp( side, -450.f, 450.f ) } );
+			const float dv = desired - s.along;
+			// When speeding up, the wish must also reach the desired air speed.
+			const float wish = std::max( std::fabs( dv ) / in.accel, std::copysign( 1.f, dv ) * desired );
+			const float side = dv == 0.f ? 0.f : std::copysign( wish, dv );
+			const auto toward = [ & ]( bool duck, float gap ) {
+				test( { press( s, gap, duck, in ), duck, false, std::clamp( side / ( duck ? .34f : 1.f ), -450.f, 450.f ) } );
+			};
+			toward( in.duck, in.target_gap );
+			if ( in.approach && !best.landed ) {
+				// Follow the local face until the target plane is reachable.
+				// Avoid entering a protruding triangle while moving sideways.
+				toward( in.duck, .002f );
+				if ( catching && std::fabs( in.target_side ) < .5f )
+					toward( !in.duck, in.target_gap );
+			}
 			if ( best.landed )
 				return best;
 		}
@@ -286,13 +316,25 @@ namespace n_wall_climb::advanced
 		// Only commit the small speed change on a measured landing.
 		if ( catching && in.slope > .001f && std::fabs( s.along ) >= 65.f && s.gap <= .08f ) {
 			const float dv = std::min( .4f, in.ulp / ( in.slope * in.dt ) );
-			for ( float fraction : { .375f, .75f, .125f, .625f, .875f, .25f, .5f } ) {
-				const float side = -std::copysign( dv * fraction / in.accel, s.along );
-				for ( bool duck : { in.duck, !in.duck } ) {
-					test( { press( s, .5f * in.ulp, duck, in ), duck, false, side / ( duck ? .34f : 1.f ) }, nullptr, true );
-					if ( done || best.landed )
+			const bool running = !in.displacement && std::fabs( s.along ) >= 200.f;
+			const auto trim = [ & ]( float speed, bool duck ) {
+				const float side = -std::copysign( speed / in.accel, s.along );
+				test( { press( s, .5f * in.ulp, duck, in ), duck, false, side / ( duck ? .34f : 1.f ) }, nullptr, true );
+				return done || best.landed;
+			};
+			constexpr float phases[] = { .375f, .75f, .125f, .625f, .875f, .25f, .5f };
+			for ( float fraction : phases )
+				if ( trim( dv * fraction, in.duck ) || ( !running && trim( dv * fraction, !in.duck ) ) )
+					return best;
+			if ( running ) {
+				// Look beyond one rounding interval, still inside the live
+				// one-percent limit checked against the actual landing.
+				for ( float fraction : { .0096f, .0047f, .00735f, .00245f } )
+					if ( trim( std::fabs( s.along ) * fraction, in.duck ) )
 						return best;
-				}
+				for ( float fraction : phases )
+					if ( trim( dv * fraction, !in.duck ) )
+						return best;
 			}
 		}
 

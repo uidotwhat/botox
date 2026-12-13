@@ -840,7 +840,8 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 	const bool as_steers    = g_air_stuck_owns_cmd;
 	const c_user_cmd as_cmd = *cmd;
 	const c_vector wall_n   = wall_tr.m_plane.m_normal;
-	const bool disp_wall    = wall_tr.m_disp_flags != 0;
+	const bool disp_wall    = wall_tr.m_disp_flags != 0 ||
+	                          ( wall_tr.surface.m_name && std::strstr( wall_tr.surface.m_name, "displacement" ) );
 	const float wall_yaw    = rad2deg( std::atan2f( -wall_n.m_y, -wall_n.m_x ) );
 
 	static auto sv_airaccelerate = g_interfaces.m_convar->find_var( "sv_airaccelerate" );
@@ -1506,16 +1507,19 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 		input.slope = std::min( std::fabs( nx ), std::fabs( ny ) );
 		input.user_into = -( raw_x * nx + raw_y * ny );
 		input.user_along = raw_y * nx - raw_x * ny;
-		if ( db_on && disp_wall && !on_ground && !recheck_only && !as_steers && std::fabs( input.start.along ) <= 18.f &&
+		if ( db_on && disp_wall && !on_ground && !recheck_only && !as_steers && std::fabs( input.start.along ) <= 165.f &&
 		     !advanced::side_request( input ) ) {
-			if ( const auto* target = s_spots.vertical_target( position( origin ), normal, m_ground_z ) ) {
+			if ( const auto* target = s_spots.vertical_target( position( origin ), normal, m_ground_z, start_vel.m_z,
+			                                                 2.f * input.half_gravity / ipt, input.start.along ) ) {
 				const auto d = target->land - position( origin );
 				input.align = true;
 				// Keep the airborne hull stable through the correction. The
 				// search can still unduck for a verified catch.
 				input.duck = user_duck || start_ducking;
 				input.target_side = nx * d.y - ny * d.x;
+				input.target_height = d.z;
 				input.target_gap = input.start.gap + nx * d.x + ny * d.y;
+				input.approach = std::fabs( input.target_side ) > 2.f || std::fabs( input.start.along ) > 18.f || input.slope > .001f;
 			}
 		}
 		m_setup_cmd = -1;
