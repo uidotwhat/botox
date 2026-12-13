@@ -897,12 +897,15 @@ void n_menu::impl_t::tab_movement( )
 						ImGui::Label( "wall climb keybind" );
 						ImGui::Keybind( "wall climb key", &GET_VARIABLE( g_variables.m_wall_climb_key, key_bind_t ) );
 						ImGui::Checkbox( "advanced##wcadvanced", &GET_VARIABLE( g_variables.m_wall_climb_advanced, bool ) );
+						ImGui::Checkbox( "Debug##wcdebug", &GET_VARIABLE( g_variables.m_wall_climb_debug, bool ) );
 						ImGui::Checkbox( "database##wcdb", &GET_VARIABLE( g_variables.m_wall_climb_database, bool ) );
 						if ( GET_VARIABLE( g_variables.m_wall_climb_database, bool ) ) {
 							ImGui::Label( "set point" );
 							ImGui::Keybind( "set point##wcdb", &GET_VARIABLE( g_variables.m_wall_climb_set_point, key_bind_t ) );
 							ImGui::Label( "find wallclimbs" );
 							ImGui::Keybind( "find wallclimbs##wcdb", &GET_VARIABLE( g_variables.m_wall_climb_find, key_bind_t ) );
+							ImGui::Label( "clear selection" );
+							ImGui::Keybind( "clear selection##wcdb", &GET_VARIABLE( g_variables.m_wall_climb_clear_selection, key_bind_t ) );
 							ImGui::Checkbox( "show points##wcdb", &GET_VARIABLE( g_variables.m_wall_climb_show_points, bool ) );
 							if ( GET_VARIABLE( g_variables.m_wall_climb_show_points, bool ) ) {
 								ImGui::ColorEdit4( "point color##wcdb", &GET_VARIABLE( g_variables.m_wall_climb_point_color, c_color ), color_picker_alpha_flags );

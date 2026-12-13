@@ -26,6 +26,7 @@ namespace n_wall_climb::advanced
 		move_t next{ };
 		const move_t* learned = nullptr;
 		float learned_gap = -1.f;
+		float landing_gap = -1.f;
 		bool steer = false;
 	};
 	struct result_t {
@@ -151,6 +152,13 @@ namespace n_wall_climb::advanced
 			test( { press( base, gap, duck, in ), duck } );
 		};
 		aim( 0, margin );
+		// A stored wish only fits the original approach speed. Recompute
+		// it from the live coast, including the measured stance change.
+		if ( catching && in.learned && in.landing_gap >= -in.ulp && in.landing_gap <= .08f ) {
+			aim( in.learned->duck != in.duck, std::max( 0.f, in.landing_gap ) );
+			if ( best.landed )
+				return best;
+		}
 		if ( in.jump ) {
 			if ( !best.valid )
 				for ( int i = 1; i <= 16 && !done; ++i )
@@ -176,7 +184,7 @@ namespace n_wall_climb::advanced
 					break;
 				}
 				++best.probes;
-				if ( !q.walk || q.ground || q.duck != in.duck || q.gap < -in.ulp ||
+				if ( !q.walk || q.ground || q.duck != a.duck || q.gap < -in.ulp ||
 				     ( std::fabs( s.along ) > 2.f && s.along * q.along <= 0.f ) )
 					break;
 				const move_t b = second ? *second : move_t{ press( q, 0.5f * in.ulp, duck, in ), duck };
@@ -199,6 +207,8 @@ namespace n_wall_climb::advanced
 		// Only align if the next step from that position actually catches.
 		if ( !done && in.learned && !in.learned->keys && in.learned_gap >= 0.f && in.learned_gap <= 2.f ) {
 			setup( { press( s, in.learned_gap, in.duck, in ), in.duck }, in.learned );
+			if ( !done && !best.setup && in.learned->duck != in.duck )
+				setup( { press( s, in.learned_gap, in.learned->duck, in ), in.learned->duck }, in.learned );
 			if ( best.setup )
 				return best;
 		}

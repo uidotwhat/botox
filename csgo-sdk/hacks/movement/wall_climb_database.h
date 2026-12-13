@@ -37,10 +37,20 @@ namespace n_wall_climb::database
 		}
 	};
 
+	enum class source_t { legacy, scan, live };
+
 	struct point_t {
 		pos_t start, land, normal;
 		advanced::move_t move;
 		std::optional< float > plane = std::nullopt;
+		source_t source = source_t::legacy;
+
+		bool usable( ) const
+		{
+			// Old scans sometimes started already grounded. Keep these records
+			// on disk but don't guide a jump to one until it is revalidated.
+			return source != source_t::legacy || move.keys || move.into != 0.f || start.dist_sq( land ) > 1.e-8f;
+		}
 
 		// The player origin is a hull radius away. Project horizontally
 		// to keep the feet height, including on tilted and diagonal walls.
@@ -119,8 +129,12 @@ namespace n_wall_climb::database
 				        p.move.into >> p.move.duck >> p.move.keys ) )
 					continue;
 				float distance;
-				if ( row >> distance )
+				if ( row >> distance ) {
 					p.plane = distance;
+					int kind;
+					if ( row >> kind && ( kind == 1 || kind == 2 ) )
+						p.source = static_cast< source_t >( kind );
+				}
 				if ( p.valid( ) )
 					points.push_back( p );
 			}
@@ -135,9 +149,33 @@ namespace n_wall_climb::database
 			float distance      = range * range;
 			for ( const auto& p : points ) {
 				const float d = pos.dist_sq( normal ? p.start : p.land );
-				if ( d < distance && ( !normal || normal->dot( p.normal ) > .9999f ) ) {
+				if ( d < distance && p.usable( ) && ( !normal || normal->dot( p.normal ) > .9999f ) ) {
 					distance = d;
 					best     = &p;
+				}
+			}
+			return best;
+		}
+
+		// Prefer a landing on the player's path. A nearby start can belong
+		// to a crouch transition or a pass in the opposite direction.
+		const point_t* approach( pos_t origin, pos_t velocity, pos_t normal, float dt, bool duck ) const
+		{
+			const auto end = origin + velocity * dt;
+			const point_t* best = nullptr;
+			float score = 1.e9f;
+			for ( const auto& p : points ) {
+				if ( !p.usable( ) || normal.dot( p.normal ) < .995f )
+					continue;
+				const auto delta = p.land - end;
+				const float horizontal = delta.x * delta.x + delta.y * delta.y;
+				const float dz = delta.z - ( p.move.duck == duck ? 0.f : p.move.duck ? 9.f : -9.f );
+				if ( horizontal > 144.f || std::fabs( dz ) > 14.f )
+					continue;
+				const float cost = horizontal + dz * dz + ( p.source == source_t::live ? 0.f : p.source == source_t::scan ? 1.f : 4.f );
+				if ( cost < score ) {
+					score = cost;
+					best = &p;
 				}
 			}
 			return best;
@@ -149,7 +187,8 @@ namespace n_wall_climb::database
 				return false;
 			for ( auto& old : points ) {
 				if ( old.land.dist_sq( p.land ) <= 1.f && old.normal.dot( p.normal ) > .9999f ) {
-					if ( !replace )
+					if ( !replace && old.usable( ) && !( p.source == source_t::scan && old.source == source_t::legacy && old.move.into == 0.f &&
+					     old.start.x == old.land.x && old.start.y == old.land.y ) )
 						return false;
 					const auto plane = old.plane;
 					old              = p;
@@ -179,7 +218,7 @@ namespace n_wall_climb::database
 				out << p.start.x << ' ' << p.start.y << ' ' << p.start.z << ' ' << p.land.x << ' ' << p.land.y << ' ' << p.land.z << ' ' << p.normal.x
 					<< ' ' << p.normal.y << ' ' << p.normal.z << ' ' << p.move.into << ' ' << p.move.duck << ' ' << p.move.keys;
 				if ( p.plane )
-					out << ' ' << *p.plane;
+					out << ' ' << *p.plane << ' ' << static_cast< int >( p.source );
 				out << '\n';
 			}
 			out.close( );

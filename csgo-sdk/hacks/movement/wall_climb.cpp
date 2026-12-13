@@ -200,8 +200,16 @@ namespace
 
 	void scan_controls( const c_user_cmd& cmd )
 	{
-		static action_t setting, finding;
-		if ( setting.pressed( GET_VARIABLE( g_variables.m_wall_climb_set_point, key_bind_t ) ) ) {
+		static action_t setting, finding, clearing;
+		const bool set = setting.pressed( GET_VARIABLE( g_variables.m_wall_climb_set_point, key_bind_t ) );
+		const bool find = finding.pressed( GET_VARIABLE( g_variables.m_wall_climb_find, key_bind_t ) );
+		if ( clearing.pressed( GET_VARIABLE( g_variables.m_wall_climb_clear_selection, key_bind_t ) ) ) {
+			botox_dbg_log( "WC SCAN clear selection cmd=%d processed=%d added=%d", cmd.m_command_number, s_region.cursor, s_region.added );
+			s_region = {};
+			movement_add_window( 2, "wallclimb selection cleared" );
+			return;
+		}
+		if ( set ) {
 			c_angle view{};
 			g_interfaces.m_engine_client->get_view_angles( view );
 			const auto eye = g_ctx.m_local->get_eye_position( );
@@ -211,34 +219,54 @@ namespace
 			n_tb::c_trace_filter_tb_world_props filter( g_ctx.m_local );
 			g_interfaces.m_engine_trace->trace_ray( ray, mask_playersolid, &filter, &hit );
 			const auto n = hit.m_plane.m_normal;
-			if ( !hit.did_hit( ) || hit.m_start_solid || hit.m_all_solid || n.length_2d( ) < .9f ||
+			if ( s_region.corners == 1 ) {
+				const auto normal = s_region.normal;
+				const float denom = position( dir ).dot( normal );
+				const float depth = std::fabs( denom ) > .01f ? ( s_region.first - position( eye ) ).dot( normal ) / denom : -1.f;
+				const auto second = depth > 0.f && depth <= 6000.f ? position( eye + dir * depth ) : position( hit.m_end );
+				s_region.select( second, normal );
+				botox_dbg_log( "WC SELECT second=%.6f,%.6f,%.6f rayDepth=%.4f size=%.3fx%.3f", second.x, second.y, second.z, depth, s_region.width, s_region.height );
+				movement_add_window( 2, "area ready · press find wallclimbs" );
+			} else if ( !hit.did_hit( ) || hit.m_start_solid || hit.m_all_solid || n.length_2d( ) < .9f ||
 			     std::fabs( n.m_z ) > k_wall_nz || botox_is_ladder_trace( hit ) ) {
 				movement_add_window( 2, "aim at a wall" );
 			} else {
 				const float d = n_tb::hull_plane_dist( hit, c_vector{}, c_vector{} );
 				const auto on_face = hit.m_end + n * ( d - hit.m_end.dot_product( n ) );
-				if ( !s_region.select( position( on_face ), position( n ) ) )
-					movement_add_window( 3, "pick the opposite corner on the same wall" );
-				else if ( s_region.corners == 1 )
-					movement_add_window( 2, "wallclimb point 1 saved" );
-				else
-					movement_add_window( 2, "area ready · press find wallclimbs" );
+				s_region.select( position( on_face ), position( n ) );
+				botox_dbg_log( "WC SELECT first=%.6f,%.6f,%.6f normal=%.9g,%.9g,%.9g plane=%.9g", on_face.m_x, on_face.m_y, on_face.m_z, n.m_x, n.m_y, n.m_z, d );
+				movement_add_window( 2, "wallclimb point 1 saved" );
 			}
 		}
-		if ( finding.pressed( GET_VARIABLE( g_variables.m_wall_climb_find, key_bind_t ) ) ) {
+		if ( find ) {
 			if ( s_region.busy ) {
 				s_region.busy = false;
+				botox_dbg_log( "WC SCAN stopped cmd=%d cells=%d/%d added=%d", cmd.m_command_number, s_region.cursor, s_region.total( ), s_region.added );
 				movement_add_window( 2, "wallclimb scan stopped" );
 			} else if ( !s_region.begin( ) )
 				movement_add_window( 2, "set two corners on the wall first" );
+			else
+				botox_dbg_log( "WC SCAN begin map=%s cmd=%d dt=%.9g base=%.9g,%.9g,%.9g normal=%.9g,%.9g,%.9g grid=%dx%d saved=%zu",
+					g_interfaces.m_engine_client->get_level_name_short( ), cmd.m_command_number, n_tick::engine_interval( ),
+					s_region.first.x, s_region.first.y, s_region.first.z, s_region.normal.x, s_region.normal.y, s_region.normal.z,
+					s_region.columns, s_region.rows, s_spots.entries( ).size( ) );
 		}
 		if ( !s_region.busy )
 			return;
 		const int before = s_region.added;
 		n_wall_climb::scan::advance( cmd, s_region, s_spots );
 		s_dirty |= s_region.added != before;
-		if ( !s_region.busy )
-			movement_add_window( 3, std::format( "wallclimb scan complete · {} new points", s_region.added ) );
+		const auto& s = s_region.stats;
+		if ( !s_region.busy || s.chunks % 64 == 1 )
+			botox_dbg_log( "WC SCAN %s cmd=%d chunks=%d cells=%d/%d faces=%d reject=%d lips=%d floors=%d trials=%d blocked=%d earlyGround=%d miss=%d outside=%d jumpFail=%d duplicates=%d moving=%d added=%d",
+				s_region.busy ? "progress" : "done", cmd.m_command_number, s.chunks, s_region.cursor, s_region.total( ), s.faces, s.rejected, s.lips, s.floors,
+				s.attempts, s.blocked, s.early, s.missed, s.outside, s.jump_failed, s.duplicate, s.moving, s_region.added );
+		if ( !s_region.busy ) {
+			const auto known = std::count_if( s_spots.entries( ).begin( ), s_spots.entries( ).end( ), []( const auto& p ) {
+				return p.usable( ) && s_region.contains( p.marker( ) );
+			} );
+			movement_add_window( 3, std::format( "wallclimb scan · {} in area · {} added or updated", known, s_region.added ) );
+		}
 	}
 
 	void render_selection( )
@@ -350,6 +378,15 @@ void n_wall_climb::request_clear( bool all_maps )
 // normal movement path below may take ownership of a jump.
 void n_wall_climb::scan::update( const c_user_cmd* cmd )
 {
+	static bool logging = false;
+	const bool debug = GET_VARIABLE( g_variables.m_wall_climb, bool ) && GET_VARIABLE( g_variables.m_wall_climb_debug, bool );
+	if ( debug && !logging && cmd && g_ctx.m_local ) {
+		const char* map = g_interfaces.m_engine_client->get_level_name_short( );
+		botox_dbg_log( "WC SCAN debug enabled map=%s dt=%.9g advanced=%d database=%d", map ? map : "?", n_tick::engine_interval( ),
+			GET_VARIABLE( g_variables.m_wall_climb_advanced, bool ), GET_VARIABLE( g_variables.m_wall_climb_database, bool ) );
+		movement_add_window( 4, "Wallclimb Debug · C:\\botox\\wallclimb_debug.log" );
+	}
+	logging = debug;
 	if ( !cmd || !g_ctx.m_local || !GET_VARIABLE( g_variables.m_wall_climb, bool ) || !select_map( ) ) {
 		s_region = { };
 		return;
@@ -480,8 +517,13 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 	const bool repeat = s_pending.confirmed( cmd->m_command_number, ( local->get_flags( ) & fl_onground ) != 0, actual ) &&
 	                    m_stomp_cmd != s_pending.cmd;
 	const auto previous_point = s_pending.point;
+	if ( s_pending.cmd >= 0 )
+		botox_dbg_log( "WC VERIFY cmd=%d previous=%d confirmed=%d ground=%d stomp=%d predicted=%.9g,%.9g,%.9g actual=%.9g,%.9g,%.9g",
+			cmd->m_command_number, s_pending.cmd, repeat, !!( local->get_flags( ) & fl_onground ), m_stomp_cmd == s_pending.cmd,
+			previous_point.land.x, previous_point.land.y, previous_point.land.z, actual.x, actual.y, actual.z );
 	if ( repeat && db_on ) {
 		s_pending.point.land = actual;
+		s_pending.point.source = db::source_t::live;
 		s_dirty |= s_spots.remember( s_pending.point );
 	}
 	s_pending = { };
@@ -584,6 +626,7 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 	trace_t wall_tr{ };
 	const float xy = start_vel.length_2d( );
 	if ( advanced_on && start_solid ) {
+		botox_dbg_log( "WC SKIP cmd=%d solid start=%.9g,%.9g,%.9g", cmd->m_command_number, origin.m_x, origin.m_y, origin.m_z );
 		m_spot.valid = false;
 		return;
 	}
@@ -691,6 +734,8 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 	bool far_pin = false, frozen = false;
 	if ( !( advanced_on ? advanced_wall( ) : find_wall( k_contact, true ) ) ) {
 		m_holding = false;
+		botox_dbg_log( "WC NO FACE cmd=%d start=%.9g,%.9g,%.9g velocity=%.9g,%.9g,%.9g ground=%d raw=%.3f,%.3f",
+			cmd->m_command_number, origin.m_x, origin.m_y, origin.m_z, start_vel.m_x, start_vel.m_y, start_vel.m_z, on_ground, raw_x, raw_y );
 		if ( advanced_on )
 			return;
 		if ( start_solid )
@@ -704,6 +749,8 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 	// ( 10-06 22:20 log ). pixel_surf yields to active( ) instead, it runs after wc
 	if ( g_air_stuck_holding || HITGODA || HITGODA2 || HITGODA3 || g_texturebug.m_hit || g_texturebug.m_hs_hit || g_edgebug.m_found ||
 	     edge_surf_latched( cmd ) ) {
+		botox_dbg_log( "WC YIELD cmd=%d air=%d surf=%d/%d/%d tb=%d/%d eb=%d", cmd->m_command_number, g_air_stuck_holding,
+			HITGODA, HITGODA2, HITGODA3, g_texturebug.m_hit, g_texturebug.m_hs_hit, g_edgebug.m_found );
 		m_holding = false;
 		++s_count[ wc_yield ];
 		return;
@@ -779,7 +826,8 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 	you.m_side_move     = g_movement.m_user_side_move_raw;
 	const bool you_leave = wish_leaves_wall( you, wall_n );
 	const auto normal = position( wall_n );
-	const auto* saved = db_on && !on_ground && !you_leave && !recheck_only ? s_spots.nearest( position( origin ), &normal ) : nullptr;
+	const auto* saved = db_on && !on_ground && !you_leave && !recheck_only ?
+		s_spots.approach( position( origin ), position( start_vel ), normal, ipt, start_ducking ) : nullptr;
 
 	n_tick::c_sim_budget budget{ };
 	budget.start( k_time_share, n_tick::engine_interval( ), n_tick::search_wc );
@@ -1373,8 +1421,10 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 	c_vector landing{ };
 	if ( advanced_on ) {
 		m_spot.valid = false;
-		if ( you_leave || ( as_steers && on_ground ) )
+		if ( you_leave || ( as_steers && on_ground ) ) {
+			botox_dbg_log( "WC SKIP cmd=%d leaving=%d airStuckOwns=%d", cmd->m_command_number, you_leave, as_steers );
 			return;
+		}
 		const float inv = 1.f / wall_n.length_2d( );
 		const float nx = wall_n.m_x * inv, ny = wall_n.m_y * inv;
 		const auto state = [ & ]( const c_vector& p, const c_vector& v, bool duck, bool ground ) {
@@ -1400,6 +1450,11 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 		if ( saved ) {
 			const auto& p = saved->start;
 			input.learned_gap = static_cast< float >( face_gap_d( c_vector( p.x, p.y, p.z ), wall_n, wall_tr.m_plane.m_distance, start_ducking ) ) * inv;
+			const auto& l = saved->land;
+			input.landing_gap = static_cast< float >( face_gap_d( c_vector( l.x, l.y, l.z ), wall_n, wall_tr.m_plane.m_distance, saved->move.duck ) ) * inv;
+			botox_dbg_log( "WC TARGET cmd=%d source=%d start=%.9g,%.9g,%.9g land=%.9g,%.9g,%.9g gap=%.9g->%.9g into=%.9g duck=%d keys=%d",
+				cmd->m_command_number, static_cast<int>( saved->source ), p.x, p.y, p.z, l.x, l.y, l.z, input.learned_gap, input.landing_gap,
+				saved->move.into, saved->move.duck, saved->move.keys );
 		}
 		input.steer = std::fabsf( raw_y * nx - raw_x * ny ) > 1.f;
 		m_setup_cmd = -1;
@@ -1422,11 +1477,18 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 			q = state( o.m_origin, o.m_vel, ( o.m_flags & fl_ducking ) != 0, ( o.m_flags & fl_onground ) != 0 );
 			if ( over_lip || recheck_only )
 				q.gap = 0.f; // The face is below us. Only evaluate the player's jump.
+			if ( GET_VARIABLE( g_variables.m_wall_climb_debug, bool ) && ( sims <= 4 || q.ground || next ) )
+				botox_dbg_log( "WC PROBE cmd=%d sim=%d next=%d into=%.9g duck=%d keys=%d end=%.9g,%.9g,%.9g gap=%.9g along=%.6f vz=%.6f ground=%d walk=%d",
+					cmd->m_command_number, sims, next, m.into, m.duck, m.keys, q.x, q.y, q.z, q.gap, q.along, q.vz, q.ground, q.walk );
 			return true;
 		};
 		const auto selected = advanced::search( input,
 		    [ & ]( auto m, auto& q ) { return probe( m, q, false ); },
 		    [ & ]( auto m, auto& q ) { return probe( m, q, true ); }, recheck_only );
+		botox_dbg_log( "WC SEARCH cmd=%d dt=%.9g n=%.9g,%.9g,%.9g plane=%.9g gap=%.9g ulp=%.9g closing=%.6f along=%.6f duck=%d planned=%d lipOnly=%d repeat=%d probes=%d cut=%d valid=%d setup=%d landed=%d into=%.9g duckOut=%d keys=%d endGap=%.9g endZ=%.9g vz=%.9g",
+			cmd->m_command_number, ipt, nx, ny, wall_n.m_z, wall_tr.m_plane.m_distance, input.start.gap, grid, input.start.closing, input.start.along,
+			start_ducking, input.planned, recheck_only, repeat, selected.probes, was_cut, selected.valid, selected.setup, selected.landed,
+			selected.move.into, selected.move.duck, selected.move.keys, selected.end.gap, selected.end.z, selected.end.vz );
 		if ( selected.setup && !as_steers ) {
 			m_setup_cmd = cmd->m_command_number + 1;
 			m_setup_into = selected.next.into;
@@ -1953,7 +2015,7 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 	// wc t: every wall tick. u = end of your cmd, s = end of what wall climb sent ( s.xy < u.xy = it cost speed ). org / vel / yaw
 	// = START + your keys, enough to replay the tick in fl_lab ( full floats: 11-05 %.4f hid 1e-5 lip windows, FL_RSENT replays what was sent ).
 	// extra sims, debug log only, not in us=
-	if ( GET_VARIABLE( g_variables.m_debug_log, bool ) ) {
+	if ( GET_VARIABLE( g_variables.m_debug_log, bool ) || GET_VARIABLE( g_variables.m_wall_climb_debug, bool ) ) {
 		const auto raw = [ & ]( c_user_cmd c, sim_out_t& out ) {
 			restore( );
 			step( c );
@@ -2041,6 +2103,8 @@ void n_wall_climb::impl_t::render( )
 		const auto* nearest = s_spots.nearest( player, nullptr, range );
 		const float size = std::clamp( GET_VARIABLE( g_variables.m_wall_climb_point_size, float ), 3.f, 24.f );
 		for ( const auto& spot : s_spots.entries( ) ) {
+			if ( !spot.usable( ) )
+				continue;
 			const auto p = spot.marker( );
 			const float dist = std::sqrt( player.dist_sq( p ) );
 			c_vector_2d screen;

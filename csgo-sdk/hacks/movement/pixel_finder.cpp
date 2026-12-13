@@ -625,34 +625,103 @@ void n_wall_climb::scan::advance( const c_user_cmd& live, region_t& region, data
 		g_interfaces.m_engine_trace->trace_ray( ray, mask_playersolid, &filter, &hit );
 		return !hit.m_start_solid && !hit.m_all_solid && hit.m_fraction < 1.f && hit.m_plane.m_normal.m_z >= .7f;
 	};
-	const auto predict = [ & ]( const c_vector& start, bool duck, float into, database::point_t& point ) {
+	auto& stats = region.stats;
+	++stats.chunks;
+	// Start outside the face and replay an airborne approach, a landing,
+	// then a jump. A drop spawned on top of a ledge isn't a usable entry.
+	const auto predict = [ & ]( const c_vector& target, bool duck, float along, bool flip, float end_gap, database::point_t& point ) {
+		++stats.attempts;
+		const bool initial_duck = duck && !flip;
+		const auto& n = point.normal;
+		const c_vector axis = c_vector( n.x, n.y, 0.f ).normalized( );
+		const c_vector tangent( axis.m_y, -axis.m_x, 0.f );
+		const float fall = 148.f;
+		c_vector seed = target - tangent * ( 2.f * along * c.dt );
+		seed.m_z += .35f + 2.f * fall * c.dt - ( flip ? 9.f : 0.f );
+		const float gap = std::max( .002f, end_gap );
+		const float shift = n_pf::wall_shift( seed.m_x, seed.m_y, seed.m_z, n.x, n.y, n.z, *point.plane,
+		                                      axis.m_x, axis.m_y, gap, initial_duck ? k_pf_hull : k_pf_stand_hull );
+		seed = seed + axis * shift;
+		trace_t clear{};
+		ray_t hull( seed, seed, pf_mins( ), c_vector( 16.f, 16.f, initial_duck ? k_pf_hull : k_pf_stand_hull ) );
+		g_interfaces.m_engine_trace->trace_ray( hull, mask_playersolid, &filter, &clear );
+		if ( clear.m_start_solid || clear.m_all_solid ) {
+			++stats.blocked;
+			return false;
+		}
 		simulated = true;
 		g_prediction.restore_entity_to_predicted_frame( frame );
-		if ( ( ( local->get_flags( ) & fl_ducking ) != 0 ) != duck &&
-		     !pf_arm( &trial, start + c.n * 32.f, 0, duck ) )
+		if ( ( ( local->get_flags( ) & fl_ducking ) != 0 ) != initial_duck &&
+		     !pf_arm( &trial, seed + axis * 32.f, 0, initial_duck ) ) {
+			++stats.blocked;
 			return false;
-		pf_place( start, c_vector( 0.f, 0.f, -32.f ) );
-		trial.m_buttons = duck ? in_duck : 0;
-		trial.m_forward_move = into;
-		trial.m_side_move = 0.f;
-		n_tb::move_fix_to_yaw( c.into.to_angle( ).m_y, trial );
-		g_prediction.begin( local, &trial );
-		g_prediction.end( local );
-		if ( !( local->get_flags( ) & fl_onground ) || pf_move_type( local ) != move_type_walk )
+		}
+		const auto step = [ & ]( int offset, bool crouch, bool jump, float into ) {
+			trial.m_buttons = ( crouch ? in_duck : 0 ) | ( jump ? in_jump : 0 );
+			trial.m_forward_move = into;
+			trial.m_side_move = 0.f;
+			n_tb::move_fix_to_yaw( ( axis * -1.f ).to_angle( ).m_y, trial );
+			local->get_tick_base( ) = tick + offset;
+			g_prediction.begin( local, &trial );
+			g_prediction.end( local );
+			local->get_tick_base( ) = tick;
+		};
+		pf_place( seed, tangent * along + c_vector( 0.f, 0.f, -fall - 2.f * c.pin ) );
+		step( 0, initial_duck, false, 0.f );
+		const auto approach = local->get_abs_origin( );
+		const auto velocity = local->get_velocity( );
+		if ( ( local->get_flags( ) & fl_onground ) || pf_move_type( local ) != move_type_walk ||
+		     velocity.m_z > -10.f || ( along && velocity.dot_product( tangent ) * along <= 0.f ) ) {
+			++stats.early;
 			return false;
-		point.start = pos( start );
+		}
+		// Target the same final hull gap as the live Advanced controller.
+		const float z = approach.m_z + ( velocity.m_z + c.pin ) * c.dt + ( flip ? 9.f : 0.f );
+		advanced::input_t in{};
+		in.dt = c.dt;
+		in.accel = std::max( .001f, pf_air_accel( ) * c.dt * local->get_surface_friction( ) );
+		in.start.closing = -velocity.dot_product( axis );
+		in.start.gap = -n_pf::wall_shift( approach.m_x, approach.m_y, z, n.x, n.y, n.z, *point.plane, axis.m_x, axis.m_y, 0.f, s_pf_h );
+		const float into = advanced::press( in.start, end_gap, duck, in );
+		step( 1, duck, false, into );
+		point.start = pos( approach );
 		point.land = pos( local->get_abs_origin( ) );
 		point.move = { into, duck };
-		if ( !point.valid( ) || !region.contains( point.marker( ) ) )
+		point.source = database::source_t::scan;
+		if ( !( local->get_flags( ) & fl_onground ) || pf_move_type( local ) != move_type_walk ||
+		     !valid_contact( point, flip ) || ( along && local->get_velocity( ).dot_product( tangent ) * along <= 0.f ) ) {
+			++stats.missed;
+			if ( stats.missed <= 8 || stats.missed % 512 == 0 )
+				botox_dbg_log( "WC MISS cell=%d target=%.9g,%.9g,%.9g approach=%.9g,%.9g,%.9g end=%.9g,%.9g,%.9g along=%.3f duck=%d flip=%d gap=%.9g targetGap=%.9g into=%.9g flags=%d",
+					region.cursor, target.m_x, target.m_y, target.m_z, approach.m_x, approach.m_y, approach.m_z, point.land.x, point.land.y,
+					point.land.z, along, duck, flip, in.start.gap, end_gap, into, local->get_flags( ) );
 			return false;
-		trial.m_buttons |= in_jump;
-		trial.m_forward_move = trial.m_side_move = 0.f;
-		local->get_tick_base( ) = tick + 1;
-		g_prediction.begin( local, &trial );
-		g_prediction.end( local );
-		local->get_tick_base( ) = tick;
-		return !( local->get_flags( ) & fl_onground ) && pf_move_type( local ) == move_type_walk &&
-		       local->get_velocity( ).m_z > 100.f && local->get_abs_origin( ).m_z > point.land.z;
+		}
+		if ( !region.contains( point.marker( ) ) || std::fabs( point.land.z - target.m_z ) > 2.f ) {
+			++stats.outside;
+			return false;
+		}
+		trace_t floor{};
+		if ( down( v( point.land ) + axis * k_pf_pj_floor + c_vector( 0.f, 0.f, .75f ), floor ) &&
+		     std::fabs( floor.m_end.m_z - point.land.z ) < .5f ) {
+			++stats.floors;
+			return false;
+		}
+		step( 2, duck, true, 0.f );
+		if ( ( local->get_flags( ) & fl_onground ) || pf_move_type( local ) != move_type_walk ||
+		     local->get_velocity( ).m_z <= 100.f || local->get_abs_origin( ).m_z <= point.land.z ) {
+			++stats.jump_failed;
+			return false;
+		}
+		stats.moving += along != 0.f;
+		if ( store.remember( point, false ) ) {
+			++region.added;
+			botox_dbg_log( "WC FOUND cell=%d start=%.9g,%.9g,%.9g end=%.9g,%.9g,%.9g n=%.9g,%.9g,%.9g gap=%.9g into=%.9g along=%.3f duck=%d flip=%d launch=%.3f",
+				region.cursor, point.start.x, point.start.y, point.start.z, point.land.x, point.land.y, point.land.z,
+				n.x, n.y, n.z, end_gap, into, along, duck, flip, local->get_velocity( ).m_z );
+		} else
+			++stats.duplicate;
+		return true;
 	};
 
 	const auto sample = [ & ]( pos_t cell ) {
@@ -660,17 +729,23 @@ void n_wall_climb::scan::advance( const c_user_cmd& live, region_t& region, data
 		// crossing the rectangle. A short wall may end just below the feet.
 		const auto at = v( cell ) - c_vector( 0.f, 0.f, .55f );
 		trace_t face{};
-		ray_t ray( at + c.n * 2.f, at - c.n * 2.f );
+		ray_t ray( at + c.n * 6.5f, at - c.n * 6.5f );
 		g_interfaces.m_engine_trace->trace_ray( ray, mask_playersolid, &filter, &face );
 		if ( !face.did_hit( ) || face.m_start_solid || face.m_all_solid ||
-		     face.m_plane.m_normal.dot_product( v( region.normal ) ) < .995f )
+		     face.m_plane.m_normal.dot_product( v( region.normal ) ) < .97f ) {
+			++stats.rejected;
 			return;
+		}
 		database::point_t p{};
 		p.normal = pos( face.m_plane.m_normal );
 		p.plane = n_tb::hull_plane_dist( face, c_vector{}, c_vector{} );
-		if ( std::fabs( p.normal.dot( cell ) - *p.plane ) > 1.f || std::fabs( p.normal.z ) > .35f )
+		if ( std::fabs( p.normal.dot( cell ) - *p.plane ) > 6.f || std::fabs( p.normal.z ) > .35f ) {
+			++stats.rejected;
 			return;
+		}
+		++stats.faces;
 		bool ladder_checked = false;
+		bool tested = false;
 		for ( bool duck : { false, true } ) {
 			s_pf_h = duck ? k_pf_hull : k_pf_stand_hull;
 			const c_vector feet = v( cell ) + c_vector( 0.f, 0.f, .95f );
@@ -705,21 +780,38 @@ void n_wall_climb::scan::advance( const c_user_cmd& live, region_t& region, data
 				trace_t lip{}, outside{};
 				if ( !down( start, lip ) )
 					continue;
+				++stats.lips;
 				// Exclude ordinary floors and broad steps.
 				const auto& surface = lip.m_plane.m_normal;
 				const float rise = -k_pf_pj_floor * surface.dot_product( c.n ) / surface.m_z;
 				if ( down( start + c.n * k_pf_pj_floor + c_vector( 0.f, 0.f, rise ), outside ) &&
-				     std::fabs( outside.m_end.m_z - lip.m_end.m_z - rise ) < .25f )
+				     std::fabs( outside.m_end.m_z - lip.m_end.m_z - rise ) < .25f ) {
+					++stats.floors;
 					continue;
+				}
 				if ( !ladder_checked && botox_is_ladder_trace( face ) )
 					return;
 				ladder_checked = true;
-				if ( predict( start, duck, 0.f, p ) || predict( start, duck, pf_press( c.dt ), p ) ) {
-					if ( store.remember( p, false ) )
-						++region.added;
+				tested = true;
+				if ( predict( lip.m_end, duck, 0.f, false, offsets[ i ], p ) ||
+				     ( duck && predict( lip.m_end, true, 0.f, true, offsets[ i ], p ) ) )
 					return;
-				}
+				if ( predict( lip.m_end, duck, 224.f, duck, offsets[ i ], p ) ||
+				     predict( lip.m_end, duck, -224.f, duck, offsets[ i ], p ) )
+					return;
+				break;
 			}
+		}
+		// A moving crouch can catch a seam that a vertical trace misses.
+		// Sample both directions independently of the vertical sweep cache.
+		const int column = ( region.cursor - 1 ) / region.rows;
+		const int row = ( region.cursor - 1 ) % region.rows;
+		if ( !tested && column % 4 == 0 && row % 2 == 0 && !botox_is_ladder_trace( face ) ) {
+			s_pf_h = k_pf_hull;
+			const float gap = .5f * std::max( 1.9073486e-6f, std::fabs( std::nextafter( at.m_x, FLT_MAX ) - at.m_x ) * std::fabs( c.n.m_x ) +
+			                                  std::fabs( std::nextafter( at.m_y, FLT_MAX ) - at.m_y ) * std::fabs( c.n.m_y ) );
+			if ( !predict( v( cell ), true, 224.f, true, gap, p ) )
+				predict( v( cell ), true, -224.f, true, gap, p );
 		}
 	};
 	do {

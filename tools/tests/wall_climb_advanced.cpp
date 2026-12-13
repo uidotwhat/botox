@@ -176,11 +176,11 @@ bool regions( )
 	for ( pos_t normal : { pos_t{ 1, 0, 0 }, pos_t{ 0, -1, 0 }, pos_t{ .6f, .8f, 0 }, pos_t{ .96f, 0, -.28f } } ) {
 		for ( float sign : { 1.f, -1.f } ) {
 			region_t box;
-			if ( box.begin( ) || !box.select( origin, normal ) || box.begin( ) || box.select( origin + normal * 4.f, normal ) || box.corners != 1 )
+			if ( box.begin( ) || !box.select( origin, normal ) || box.begin( ) || box.corners != 1 )
 				return false;
 			const auto other = origin + box.along * ( sign * 11.f ) + box.up * ( -sign * 6.5f );
-			if ( box.select( other, normal * -1.f ) || !box.select( other, normal ) || !box.begin( ) || box.total( ) != 56 ||
-			     box.contains( other + normal * 5.f ) || box.contains( box.at( 1.5f, .5f ) ) )
+			if ( !box.select( other, normal * -1.f ) || !box.begin( ) || box.total( ) != 56 || box.contains( other + normal * 8.f ) ||
+			     box.contains( box.at( 1.5f, .5f ) ) )
 				return false;
 			pos_t last{ };
 			int visits = 0;
@@ -194,6 +194,11 @@ bool regions( )
 			}
 			if ( visits != box.total( ) || last.dist_sq( box.at( 1.f, box.height > 0 ? 0.f : 1.f ) ) > .00001f || !box.begin( ) || box.cursor ||
 			     !box.select( origin, normal ) || box.busy || box.corners != 1 )
+				return false;
+			if ( !box.select( origin, normal ) || !box.begin( ) || box.total( ) < 4 )
+				return false;
+			box = { };
+			if ( box.corners || box.busy || box.begin( ) )
 				return false;
 		}
 	}
@@ -352,6 +357,50 @@ bool learning( const std::filesystem::path& dir )
 	return fresh.remember( p ) && fresh.save( );
 }
 
+bool moving_contacts( const std::filesystem::path& dir )
+{
+	using namespace n_wall_climb::database;
+	using namespace n_wall_climb::scan;
+	const pos_t n{ 1, 0, 0 };
+	const point_t mid{ { 16.002f, 0, 10 }, { 16.00004f, 3.5f, 16.59f }, n, { 1.97f, true }, 0.f, source_t::live };
+	if ( !valid_contact( mid, true ) || valid_contact( mid, false ) )
+		return false;
+	point_t stale{ mid.land, mid.land, n, { 0, true }, 0.f };
+	if ( stale.usable( ) || valid_contact( stale, false ) )
+		return false;
+	store_t db;
+	db.select( dir, "moving" );
+	if ( !db.remember( stale ) || !db.remember( mid ) || !db.save( ) )
+		return false;
+	auto other   = mid;
+	other.land.y = -3.5f;
+	other.source = source_t::scan;
+	if ( !db.remember( other, false ) || !db.save( ) )
+		return false;
+	store_t reload;
+	reload.select( dir, "moving" );
+	for ( float sign : { -1.f, 1.f } ) {
+		const auto* chosen = reload.approach( mid.start, { 0.f, sign * 224.f, -148.f }, n, 1.f / 64, false );
+		if ( !chosen || chosen->land.y * sign <= 0.f || chosen->source == source_t::legacy )
+			return false;
+	}
+	// A stored wish misses at a changed gap. Only the corrected press lands.
+	input_t in{ { .003f, 0, 224, 10, -148, false, false, true }, 1.f / 64, 12.f / 64, .00006f, 0, false, false, false };
+	in.learned         = &mid.move;
+	in.landing_gap     = .00004f;
+	const float target = press( in.start, in.landing_gap, true, in );
+	auto r             = search(
+        in,
+        [ & ]( move_t m, state_t& q ) {
+            q        = in.start;
+            q.duck   = m.duck;
+            q.ground = m.duck && m.into == target;
+            return true;
+        },
+        []( move_t, state_t& ) { return false; } );
+	return r.landed && r.move.into != mid.move.into;
+}
+
 int main( )
 {
 	bool ok = guards( );
@@ -364,6 +413,7 @@ int main( )
 	if ( !std::filesystem::create_directory( dir ) )
 		return 1;
 	ok &= learning( dir );
+	ok &= moving_contacts( dir );
 	std::filesystem::remove_all( dir );
 	std::printf( "guards, wall projection, scan regions and database: %s\n", ok ? "ok" : "failed" );
 	ok &= sweep( 12 );

@@ -7,6 +7,14 @@ namespace n_wall_climb::scan
 {
 	using database::pos_t;
 
+	inline bool valid_contact( const database::point_t& point, bool crouch_transition )
+	{
+		// In air, crouching raises the feet by nine units. Account for
+		// that change when requiring real descent into the contact.
+		const float drop = point.start.z + ( crouch_transition ? 9.f : 0.f ) - point.land.z;
+		return point.valid( ) && drop > .1f && drop < 10.f;
+	}
+
 	// Each stance and horizontal offset has its own vertical sweep. Never
 	// reuse an empty interval across different coordinates, even one ULP.
 	struct lane_t {
@@ -37,12 +45,18 @@ namespace n_wall_climb::scan
 		}
 	};
 
+	struct stats_t {
+		int faces = 0, rejected = 0, lips = 0, floors = 0, attempts = 0, blocked = 0, early = 0;
+		int missed = 0, outside = 0, jump_failed = 0, duplicate = 0, moving = 0, chunks = 0;
+	};
+
 	struct region_t {
 		static constexpr size_t offset_count = 5;
 		pos_t first{ }, normal{ }, along{ }, up{ };
 		int corners = 0, columns = 0, rows = 0, cursor = 0, added = 0;
 		float width = 0.f, height = 0.f;
 		bool busy = false;
+		stats_t stats{};
 		lane_t lanes[ 2 ][ offset_count ]{ };
 
 		bool select( pos_t p, pos_t n )
@@ -58,12 +72,12 @@ namespace n_wall_climb::scan
 				corners            = 1;
 				return true;
 			}
-			const auto d  = p - first;
-			const float w = d.dot( along );
-			if ( n.dot( normal ) < .995f || std::fabs( d.dot( normal ) ) > 1.f || std::fabs( w ) < 1.f || std::fabs( d.z ) < 1.f )
-				return false;
-			width   = w;
-			height  = d.z;
+			// Only the first corner defines the plane. Trim and pipes can
+			// supply a completely different normal at the second corner.
+			const auto d = p - first;
+			const auto span = []( float value ) { return std::copysign( std::max( 1.f, std::fabs( value ) ), value ); };
+			width = span( d.dot( along ) );
+			height = span( d.z );
 			columns = 1 + static_cast< int >( std::ceil( std::fabs( width ) / 2.f ) );
 			rows    = 1 + static_cast< int >( std::ceil( std::fabs( height ) ) );
 			corners = 2;
@@ -78,7 +92,7 @@ namespace n_wall_climb::scan
 		{
 			const auto d  = p - first;
 			const float u = d.dot( along );
-			return corners == 2 && std::fabs( d.dot( normal ) ) <= 1.f && u >= std::min( 0.f, width ) - .05f && u <= std::max( 0.f, width ) + .05f &&
+			return corners == 2 && std::fabs( d.dot( normal ) ) <= 6.f && u >= std::min( 0.f, width ) - .05f && u <= std::max( 0.f, width ) + .05f &&
 			       d.z >= std::min( 0.f, height ) - .05f && d.z <= std::max( 0.f, height ) + .05f;
 		}
 		int total( ) const
@@ -90,6 +104,7 @@ namespace n_wall_climb::scan
 			if ( corners != 2 )
 				return false;
 			cursor = added = 0;
+			stats = {};
 			busy           = true;
 			return true;
 		}
