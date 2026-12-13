@@ -605,9 +605,11 @@ void n_wall_climb::scan::advance( const c_user_cmd& live, region_t& region, data
 {
 	auto* local = g_ctx.m_local;
 	const int frame = g_interfaces.m_prediction->m_commands_predicted - 1;
-	if ( frame < 0 || !region.busy )
+	// -1 is the original prediction frame. It is common on local servers.
+	if ( frame < -1 || !region.busy )
 		return;
-	const auto deadline = n_tick::qpc_now( ) + n_tick::qpc_freq( ) / 800; // ~1.25 ms per command
+	const auto deadline = n_tick::qpc_now( ) + n_tick::qpc_freq( ) / 800;
+	const float bottom = region.first.z + std::min( region.height, 0.f ) + .95f;
 	const auto v = []( pos_t p ) { return c_vector( p.x, p.y, p.z ); };
 	const auto pos = []( const c_vector& p ) { return pos_t{ p.m_x, p.m_y, p.m_z }; };
 	const auto saved_height = s_pf_h;
@@ -618,8 +620,8 @@ void n_wall_climb::scan::advance( const c_user_cmd& live, region_t& region, data
 	auto c = pf_make_ctx( &trial, v( region.normal ) );
 	n_tb::c_trace_filter_tb_world_props filter( local );
 	bool simulated = false;
-	const auto down = [ & ]( const c_vector& origin, trace_t& hit ) {
-		ray_t ray( origin, origin - c_vector( 0.f, 0.f, 2.f ), pf_mins( ), pf_maxs( ) );
+	const auto down = [ & ]( const c_vector& origin, trace_t& hit, float depth = 2.f ) {
+		ray_t ray( origin, origin - c_vector( 0.f, 0.f, depth ), pf_mins( ), pf_maxs( ) );
 		g_interfaces.m_engine_trace->trace_ray( ray, mask_playersolid, &filter, &hit );
 		return !hit.m_start_solid && !hit.m_all_solid && hit.m_fraction < 1.f && hit.m_plane.m_normal.m_z >= .7f;
 	};
@@ -660,7 +662,7 @@ void n_wall_climb::scan::advance( const c_user_cmd& live, region_t& region, data
 		trace_t face{};
 		ray_t ray( at + c.n * 2.f, at - c.n * 2.f );
 		g_interfaces.m_engine_trace->trace_ray( ray, mask_playersolid, &filter, &face );
-		if ( !face.did_hit( ) || face.m_start_solid || face.m_all_solid || botox_is_ladder_trace( face ) ||
+		if ( !face.did_hit( ) || face.m_start_solid || face.m_all_solid ||
 		     face.m_plane.m_normal.dot_product( v( region.normal ) ) < .995f )
 			return;
 		database::point_t p{};
@@ -668,6 +670,7 @@ void n_wall_climb::scan::advance( const c_user_cmd& live, region_t& region, data
 		p.plane = n_tb::hull_plane_dist( face, c_vector{}, c_vector{} );
 		if ( std::fabs( p.normal.dot( cell ) - *p.plane ) > 1.f || std::fabs( p.normal.z ) > .35f )
 			return;
+		bool ladder_checked = false;
 		for ( bool duck : { false, true } ) {
 			s_pf_h = duck ? k_pf_hull : k_pf_stand_hull;
 			const c_vector feet = v( cell ) + c_vector( 0.f, 0.f, .95f );
@@ -679,8 +682,26 @@ void n_wall_climb::scan::advance( const c_user_cmd& live, region_t& region, data
 			const bool x_axis = std::fabs( c.n.m_x ) >= std::fabs( c.n.m_y );
 			const float axis = std::fabs( x_axis ? flush.m_x : flush.m_y );
 			const float grid = ( std::nextafter( axis, FLT_MAX ) - axis ) / std::fabs( x_axis ? c.n.m_x : c.n.m_y );
-			for ( const float offset : { 0.f, grid, .000125f, k_pf_gap_pj, k_pf_gap_rest } ) {
-				const c_vector start = flush + c.n * offset;
+			const float offsets[] = { 0.f, grid, .000125f, k_pf_gap_pj, k_pf_gap_rest };
+			auto& lanes = region.lanes[ duck ];
+			static_assert( std::size( offsets ) == region_t::offset_count );
+			c_vector starts[ std::size( offsets ) ];
+			for ( size_t i = 0; i < std::size( offsets ); ++i ) {
+				starts[ i ] = flush + c.n * offsets[ i ];
+				const auto& start = starts[ i ];
+				bool duplicate = false;
+				for ( size_t j = 0; j < i; ++j )
+					duplicate |= start.m_x == starts[ j ].m_x && start.m_y == starts[ j ].m_y;
+				if ( duplicate )
+					continue;
+				if ( region.normal.z == 0.f && p.normal.z == 0.f && !lanes[ i ].needs_probe( pos( start ), bottom, [ & ]( float depth ) {
+					trace_t span{};
+					down( start, span, depth );
+					if ( !span.did_hit( ) || span.m_all_solid )
+						return start.m_z - depth;
+					return span.m_start_solid ? start.m_z : span.m_end.m_z;
+				} ) )
+					continue;
 				trace_t lip{}, outside{};
 				if ( !down( start, lip ) )
 					continue;
@@ -690,6 +711,9 @@ void n_wall_climb::scan::advance( const c_user_cmd& live, region_t& region, data
 				if ( down( start + c.n * k_pf_pj_floor + c_vector( 0.f, 0.f, rise ), outside ) &&
 				     std::fabs( outside.m_end.m_z - lip.m_end.m_z - rise ) < .25f )
 					continue;
+				if ( !ladder_checked && botox_is_ladder_trace( face ) )
+					return;
+				ladder_checked = true;
 				if ( predict( start, duck, 0.f, p ) || predict( start, duck, pf_press( c.dt ), p ) ) {
 					if ( store.remember( p, false ) )
 						++region.added;

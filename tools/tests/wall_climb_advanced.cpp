@@ -192,12 +192,79 @@ bool regions( )
 				if ( !p.valid( ) || p.marker( ).dist_sq( last ) > .00001f || p.marker( ).z != last.z )
 					return false;
 			}
-			if ( visits != box.total( ) || last.dist_sq( other ) > .00001f || !box.begin( ) || box.cursor || !box.select( origin, normal ) ||
-			     box.busy || box.corners != 1 )
+			if ( visits != box.total( ) || last.dist_sq( box.at( 1.f, box.height > 0 ? 0.f : 1.f ) ) > .00001f || !box.begin( ) || box.cursor ||
+			     !box.select( origin, normal ) || box.busy || box.corners != 1 )
 				return false;
 		}
 	}
 	return true;
+}
+
+// Count collision queries, not wall-clock time. Compare every short sweep
+// with an exhaustive scan of the same narrow ledges and an empty wall.
+bool scan_cost( bool empty )
+{
+	using namespace n_wall_climb::scan;
+	region_t box;
+	const pos_t normal{ -1, 0, 0 };
+	if ( !box.select( { -1440, -2048, -200 }, normal ) || !box.select( { -1440, -1792, -72 }, normal ) || !box.begin( ) )
+		return false;
+	int direct = 0, fast = 0, hits = 0;
+	while ( box.busy ) {
+		auto at = box.next( );
+		at.z += .95f;
+		++direct; // local face
+		++fast;
+		for ( int duck = 0; duck < 2; ++duck ) {
+			for ( size_t i = 0; i < region_t::offset_count; ++i ) {
+				const auto sweep = [ & ]( float depth ) {
+					float stop = at.z - depth;
+					if ( !empty ) {
+						for ( float z : { -72.f, -81.05f, -106.27f, -133.21f, -163.309f, -199.8f } ) {
+							// Include a partially obstructed column and offset-specific lips.
+							if ( z > -90.f && ( !duck || at.y < -2000.f ) )
+								continue;
+							if ( z < -125.f && i != 1 && i != 3 )
+								continue;
+							if ( z <= at.z && z > stop )
+								stop = z;
+						}
+					}
+					return stop;
+				};
+				++direct;
+				const bool expected = sweep( 2.f ) > at.z - 2.f;
+				const bool probe    = box.lanes[ duck ][ i ].needs_probe( at, -199.05f, [ & ]( float depth ) {
+                    ++fast;
+                    return sweep( depth );
+                } );
+				fast += probe;
+				if ( expected && !probe )
+					return false;
+				hits += expected;
+			}
+		}
+	}
+	std::printf( "%s: %d -> %d face and hull traces, %d candidate hits preserved\n", empty ? "empty wall" : "ledges", direct, fast, hits );
+	return fast < direct / 3 && ( empty || hits > 0 );
+}
+
+bool scan_guards( )
+{
+	using namespace n_wall_climb::scan;
+	lane_t lane;
+	const auto clear = []( float depth ) { return 100.f - depth; };
+	if ( lane.needs_probe( { 1, 0, 100 }, 0, clear ) )
+		return false;
+	const auto blocked = []( float ) { return 99.f; };
+	// A one-ULP shift can change the support. Never reuse the previous miss.
+	if ( !lane.needs_probe( { std::nextafter( 1.f, 2.f ), 0, 99 }, 0, blocked ) )
+		return false;
+	lane = { };
+	if ( lane.needs_probe( { 1, 0, 100 }, 0, []( float ) { return 90.f; } ) )
+		return false;
+	// Exact checks resume just above the first obstruction.
+	return lane.needs_probe( { 1, 0, 92.1f }, 0, []( float ) { return 90.f; } );
 }
 
 bool learning( const std::filesystem::path& dir )
@@ -289,6 +356,9 @@ int main( )
 {
 	bool ok = guards( );
 	ok &= regions( );
+	ok &= scan_guards( );
+	ok &= scan_cost( true );
+	ok &= scan_cost( false );
 	const auto dir =
 		std::filesystem::temp_directory_path( ) / ( "wc-test-" + std::to_string( std::chrono::steady_clock::now( ).time_since_epoch( ).count( ) ) );
 	if ( !std::filesystem::create_directory( dir ) )
