@@ -665,12 +665,15 @@ void n_menu::impl_t::tab_movement( )
 						ImGui::Label( "edge surf keybind" );
 						ImGui::Keybind( "edge surf key", &GET_VARIABLE( g_variables.m_edge_surf_key, key_bind_t ) );
 						ImGui::Checkbox( "advanced##esurfadvanced", &GET_VARIABLE( g_variables.m_edge_surf_advanced, bool ) );
+						if ( GET_VARIABLE( g_variables.m_edge_surf_advanced, bool ) )
+							ImGui::Checkbox( "ebanat##esurfebanat", &GET_VARIABLE( g_variables.m_edge_surf_ebanat, bool ) );
+						ImGui::Checkbox( "allow to jump##esurfjump", &GET_VARIABLE( g_variables.m_edge_surf_allow_jump, bool ) );
 						ImGui::Checkbox( "autostrafe##esurfstrafe", &GET_VARIABLE( g_variables.m_edge_surf_autostrafe, bool ) );
+						ImGui::Checkbox( "smoothness##esurfsmooth", &GET_VARIABLE( g_variables.m_edge_surf_smoothness, bool ) );
 						ImGui::SliderFloat( "reach##esurfreach", &GET_VARIABLE( g_variables.m_edge_surf_reach, float ), 0.1f, 32.f, "%.1f u" );
 						ImGui::SliderFloat( "lead range##esurfrange", &GET_VARIABLE( g_variables.m_edge_surf_range, float ), 8.f, 512.f, "%.0f u" );
 						/* 0 = straight press into the wall, else air strafe toward it turning this many degrees a tick */
 						ImGui::SliderFloat( "delta strafe##esurfdelta", &GET_VARIABLE( g_variables.m_edge_surf_delta_strafe, float ), 0.f, 15.f, "%.2f" );
-						/* a ledge that would turn / stop over half your speed is skipped unless you strafe into it */
 						ImGui::Checkbox( "avoid speed loss##esurfloss", &GET_VARIABLE( g_variables.m_edge_surf_avoid_loss, bool ) );
 						/* off = edge surf never ducks / unducks for you */
 						ImGui::Checkbox( "auto crouch##esurfcrouch", &GET_VARIABLE( g_variables.m_edge_surf_auto_crouch, bool ) );

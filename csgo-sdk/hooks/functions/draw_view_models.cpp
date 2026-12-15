@@ -5,6 +5,8 @@
 #include "../../hacks/visuals/viewmodel_fps.h"
 #include "../hooks.h"
 
+float edge_surf_viewmodel_height( float z );
+
 void __fastcall n_detoured_functions::draw_view_models( void* ecx, void* edx, c_view_setup& setup, bool draw_view_model, bool draw_scope_lens_mask )
 {
 	static auto original = g_hooks.m_draw_view_models.get_original< decltype( &n_detoured_functions::draw_view_models ) >( );
@@ -20,8 +22,12 @@ void __fastcall n_detoured_functions::draw_view_models( void* ecx, void* edx, c_
 		n_detoured_functions::screen_passes( &setup, true );
 
 	g_model_glow.begin_view_models( draw_scope_lens_mask );
+	// CalcViewModelView already placed the hands before OverrideView moved the camera.
+	const float world_z = setup.m_origin.m_z;
+	setup.m_origin.m_z = edge_surf_viewmodel_height( world_z );
 	g_viewmodel_fps.begin( setup );
 	original( ecx, edx, setup, draw_view_model, draw_scope_lens_mask );
 	g_viewmodel_fps.end( );
+	setup.m_origin.m_z = world_z;
 	g_model_glow.end_view_models( );
 }

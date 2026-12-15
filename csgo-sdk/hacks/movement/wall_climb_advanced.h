@@ -327,6 +327,31 @@ namespace n_wall_climb::advanced
 				if ( trim( dv * fraction, in.duck ) || ( !running && trim( dv * fraction, !in.duck ) ) )
 					return best;
 			if ( running ) {
+				// A gap in an angled seam can end one running step ahead.
+				// Coast parallel to it, then use the measured next position.
+				// Never replace the player's input for an unverified setup.
+				if ( inward_pass && !s.duck && s.gap > 0.f && s.vz < -100.f && best.probes + 2 <= limit ) {
+					const move_t coast_move{};
+					state_t middle{}, end{};
+					if ( !predict( coast_move, middle ) )
+						return best;
+					++best.probes;
+					if ( middle.walk && !middle.ground && !middle.duck && middle.gap > 0.f && middle.gap <= .08f &&
+					     middle.along * s.along > 0.f && std::fabs( middle.along ) >= .99f * std::fabs( s.along ) ) {
+						const bool lift = -s.vz * in.dt > 4.5f;
+						const move_t next{ press( middle, .5f * in.ulp, lift, in ), lift };
+						if ( !preview( next, end ) )
+							return best;
+						++best.probes;
+						if ( can_land( in, end ) ) {
+							best.move = coast_move;
+							best.end = middle;
+							best.valid = best.setup = true;
+							best.next = next;
+							return best;
+						}
+					}
+				}
 				// Look beyond one rounding interval, still inside the live
 				// one-percent limit checked against the actual landing.
 				for ( float fraction : { .0096f, .0047f, .00735f, .00245f } )

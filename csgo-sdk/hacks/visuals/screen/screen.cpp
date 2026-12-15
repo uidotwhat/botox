@@ -439,9 +439,78 @@ void n_screen::impl_t::third_person( const bool restore )
 	m_third_person_on = true;
 }
 
-// ClientModeShared::OverrideView laid the camera back along the view; shift it in camera right/up ( c_thirdpersonshoulder math )
+extern bool g_edge_surf_active;
+extern int g_edge_surf_pin_cmd;
+
+namespace {
+	int surf_frame = -1;
+	float surf_raw_z, surf_draw_z;
+}
+
+float edge_surf_viewmodel_height( float z )
+{
+	return g_interfaces.m_global_vars_base && surf_frame == g_interfaces.m_global_vars_base->m_frame_count && z == surf_draw_z
+	           ? surf_raw_z : z;
+}
+
 void n_screen::impl_t::on_override_view_post( c_view_setup* setup )
 {
+	static float last_time = -1.f, last_z = 0.f, correction = 0.f, hold_until = -1.f;
+	static float anchor_z = 0.f, anchor_until = -1.f;
+	static int last_pin = -1;
+	if ( setup && g_interfaces.m_global_vars_base && g_ctx.m_local && g_ctx.m_local->is_alive( ) &&
+	     !g_interfaces.m_input->m_camera_in_third_person && GET_VARIABLE( g_variables.m_edge_surf, bool ) &&
+	     GET_VARIABLE( g_variables.m_edge_surf_smoothness, bool ) ) {
+		const float now = g_interfaces.m_global_vars_base->m_real_time;
+		const float dt = now - last_time;
+		const float z = setup->m_origin.m_z;
+		const float delta = last_z - z;
+		if ( surf_frame == g_interfaces.m_global_vars_base->m_frame_count && z == surf_draw_z )
+			return;
+		if ( last_time < 0.f || dt < 0.f || dt > 0.1f || std::abs( delta ) > 24.f ) {
+			correction = 0.f;
+			hold_until = -1.f;
+			anchor_until = -1.f;
+		} else {
+			// Keep filtering across brief gaps between crouch commands.
+			if ( g_edge_surf_active )
+				hold_until = now + 0.05f;
+			const bool riding = now <= hold_until;
+			// A crouch lift and recatch move the feet and eye in opposite
+			// directions. Keep a single world height for that short cycle.
+			if ( g_edge_surf_active && g_edge_surf_pin_cmd >= 0 && g_edge_surf_pin_cmd != last_pin ) {
+				if ( now > anchor_until )
+					anchor_z = last_z + correction;
+				anchor_until = now + .22f;
+			}
+			if ( !riding || std::abs( z - anchor_z ) > 21.f )
+				anchor_until = -1.f;
+			if ( now <= anchor_until )
+				correction = anchor_z - z;
+			else {
+				if ( riding )
+					correction += delta;
+				correction = std::clamp( correction * std::exp( -dt / ( riding ? 0.075f : 0.045f ) ), -21.f, 21.f );
+			}
+			if ( std::abs( correction ) < 0.001f )
+				correction = 0.f;
+		}
+		last_z = z;
+		last_time = now;
+		setup->m_origin.m_z += correction;
+		surf_raw_z = z;
+		surf_draw_z = setup->m_origin.m_z;
+		surf_frame = g_interfaces.m_global_vars_base->m_frame_count;
+	} else {
+		surf_frame = -1;
+		hold_until = -1.f;
+		last_time = -1.f;
+		correction = 0.f;
+		anchor_until = -1.f;
+	}
+	last_pin = g_edge_surf_pin_cmd;
+
+	// ClientModeShared::OverrideView laid the camera back along the view; shift it in camera right/up ( c_thirdpersonshoulder math )
 	if ( !setup || !m_third_person_on || !g_interfaces.m_input->m_camera_in_third_person || !g_ctx.m_local )
 		return;
 

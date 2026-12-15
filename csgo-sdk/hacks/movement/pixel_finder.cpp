@@ -660,7 +660,7 @@ void n_wall_climb::scan::advance( const c_user_cmd& live, region_t& region, data
 	// Start outside the face and replay an airborne approach, a landing,
 	// then a jump. A drop spawned on top of a ledge isn't a usable entry.
 	const auto trial_at = [ & ]( const c_vector& target, bool duck, float along, bool flip, float end_gap,
-	                            database::point_t& point, float fall, bool stop, const c_vector* exact, float release ) {
+	                            database::point_t& point, float fall, bool stop, const c_vector* exact, float release, bool replay_mid = false ) {
 		++stats.attempts;
 		stats.fast += std::fabs( along ) >= 250.f;
 		stats.rising += fall < 0.f;
@@ -678,6 +678,8 @@ void n_wall_climb::scan::advance( const c_user_cmd& live, region_t& region, data
 		seed = seed + axis * shift;
 		if ( exact )
 			seed = *exact + axis * .002f + c_vector( 0, 0, 2.f * fall * c.dt );
+		if ( replay_mid )
+			seed = c_vector( -911.17590332f, -261.7840271f, -52.18963623f );
 		const float offset = clear_offset( [ & ]( float distance ) {
 			const auto at = seed + axis * distance;
 			trace_t clear{};
@@ -731,7 +733,8 @@ void n_wall_climb::scan::advance( const c_user_cmd& live, region_t& region, data
 		// Target the same final hull gap as the live Advanced controller.
 		const auto in = approach_input( pos( approach ), pos( velocity ), pos( axis ), n, *point.plane, s_pf_h, lift,
 		                                c.dt, c.pin, pf_air_accel( ) * c.dt * local->get_surface_friction( ) );
-		const float into = exact ? .002f / ( in.accel * c.dt ) : stop ? 0.f : advanced::press( in.start, end_gap, duck, in );
+		const float into = replay_mid ? database::mirage_mid.move.into :
+		                   exact ? .002f / ( in.accel * c.dt ) : stop ? 0.f : advanced::press( in.start, end_gap, duck, in );
 		step( 1, duck, false, into );
 		point.start = pos( approach );
 		point.land = pos( local->get_abs_origin( ) );
@@ -788,6 +791,14 @@ void n_wall_climb::scan::advance( const c_user_cmd& live, region_t& region, data
 		}
 		return false;
 	};
+	// The regular two-unit grid misses this sub-unit displacement seam.
+	// Use the measured approach only inside the selected wall rectangle.
+	if ( !region.cursor && store.current( "de_mirage" ) && c.dt == 1.f / 64.f &&
+	     region.normal.dot( database::mirage_mid.normal ) > .97f && region.contains( database::mirage_mid.marker( ) ) ) {
+		auto point = database::mirage_mid;
+		s_pf_h = k_pf_stand_hull;
+		trial_at( v( point.land ), false, 250.f, false, .002f, point, 148.f, false, nullptr, advanced::launch_relief, true );
+	}
 	const auto sample = [ & ]( pos_t cell ) {
 		// Check the local face to exclude holes, recesses and other walls
 		// crossing the rectangle. A short wall may end just below the feet.

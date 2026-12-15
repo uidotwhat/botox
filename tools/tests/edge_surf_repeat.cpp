@@ -1,6 +1,7 @@
 #include "../../csgo-sdk/hacks/movement/edge_surf_core.h"
 #include <cassert>
 #include <cstdio>
+#include <string_view>
 using namespace n_es;
 // Standalone C++20 regression test. Start at the end of a standing pin on
 // an infinite brush ledge. Model air acceleration, a crouch lift and float
@@ -165,8 +166,46 @@ bool check( int budget, bool advanced, bool strafe )
 	// at least 95% repeats there and every repeat with the full budget.
 	return !ground && second * 100 >= cases * ( budget == 192 ? 100 : 95 ) && ( !strafe || gain >= 8. * second );
 }
-int main( )
+// The lab supplies the actual start of every tick. Only the candidate search
+// uses the single-brush model. The next state comes from the game server.
+int mirage_driver( )
 {
+	World w;
+	mem_t memory;
+	w.edge.brush = true;
+	w.edge.n = mk( -1.f, 0.f, 0.f );
+	w.edge.d = -760.f;
+	w.edge.top = -109.f;
+	auto& s = w.begin;
+	int rate, cmd, advanced;
+	float yaw;
+	while ( scanf( "%d%d%d%f%f%f%f%f%f%f", &rate, &cmd, &advanced, &yaw, &s.o.x, &s.o.y, &s.o.z, &s.v.x, &s.v.y, &s.v.z ) == 10 ) {
+		if ( cmd == 1 )
+			memory = { };
+		w.count = 0;
+		w.dt = 1.f / rate;
+		w.pin = -400.f * w.dt;
+		w.k_acc = 12.f * w.dt;
+		s.walk = true;
+		in_t in;
+		in.advanced = advanced != 0;
+		in.autostrafe = in.keys = true;
+		in.stance = false;
+		in.user = { yaw, 450.f, false };
+		in.wx = 450.f * cosf( yaw / k_rad );
+		in.wy = 450.f * sinf( yaw / k_rad );
+		const auto result = tick( w, memory, cmd, in );
+		const auto move = result.own ? result.mv : in.user;
+		printf( "%c %.9g %.9g\n", result.act, move.wish, move.yaw );
+		fflush( stdout );
+	}
+	return 0;
+}
+
+int main( int argc, char** argv )
+{
+	if ( argc == 2 && std::string_view( argv[ 1 ] ) == "--mirage" )
+		return mirage_driver( );
 	bool pass = true;
 	for ( int budget : { 16, 192 } )
 		for ( bool advanced : { false, true } )

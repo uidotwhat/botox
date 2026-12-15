@@ -47,7 +47,7 @@ namespace n_es
 	/* one tick of input: wish toward world yaw ( forwardmove units, duck crop already undone ) + the duck bit */
 	struct mv_t {
 		float yaw = 0.f, wish = 0.f;
-		bool duck = false;
+		bool duck = false, jump = false;
 	};
 	struct hull_t {
 		v3 mins{ }, maxs{ };
@@ -392,7 +392,7 @@ namespace n_es
 	// Keep the proven crossing's normal motion and spend spare acceleration
 	// along the edge. A faster miss, landing or outward kick never replaces it.
 	template < class W >
-	mv_t strafe_pin( W& w, const edge_t& f, const hull_t& h, const st_t& s, const mv_t& original )
+	mv_t strafe_pin( W& w, const edge_t& f, const hull_t& h, const st_t& s, const mv_t& original, const float brake = 0.f )
 	{
 		const float travel = along( f, s.v );
 		if ( w.sims_left( ) < 2 || original.duck != s.duck || fabsf( travel ) < 1.f )
@@ -413,12 +413,15 @@ namespace n_es
 			if ( w.sims_left( ) <= 0 )
 				break;
 			mv_t candidate;
-			if ( !strafe_to( w, f, s, target + offset * tolerance / w.dt, candidate ) )
+			const float close = target + offset * tolerance / w.dt;
+			if ( brake > 0.f )
+				candidate = press_along( w, f, s.v, close, -sign * brake, s.duck );
+			else if ( !strafe_to( w, f, s, close, candidate ) )
 				continue;
 			w.reset( );
 			const st_t end = w.sim( candidate );
 			const float gained = sign * along( f, end.v );
-			if ( gained > fastest && verdict( w, f, h, end, speed ) == k_pin &&
+			if ( ( brake > 0.f ? gained < fastest && gained > 0.f : gained > fastest ) && verdict( w, f, h, end, speed ) == k_pin &&
 			     fabsf( gap( f, end.o, h ) - gap( f, base.o, h ) ) <= tolerance &&
 			     fabsf( closing( f, end.v ) - target ) * w.dt <= tolerance ) {
 				best = candidate;
@@ -426,6 +429,30 @@ namespace n_es
 			}
 		}
 		return best;
+	}
+
+	// A single clipped fall can look identical to a ride. Require three consecutive
+	// moving ticks from one prediction, without lifting the hull or changing stance.
+	template < class W >
+	bool holds_line( W& w, const edge_t& f, const hull_t& h, const st_t& s, const mv_t& mv )
+	{
+		const float travel = along( f, s.v );
+		if ( mv.duck != s.duck || fabsf( travel ) < 1.f || w.sims_left( ) < 3 )
+			return false;
+		w.reset( );
+		st_t prev = s;
+		for ( int i = 0; i < 3; ++i ) {
+			if ( w.sims_left( ) <= 0 )
+				return false;
+			const st_t q = w.sim( mv );
+			const float step = along( f, q.o ) - along( f, prev.o );
+			if ( q.duck != s.duck || verdict( w, f, h, q, speed_xy( s.v ) ) != k_pin ||
+			     fabsf( q.o.z - s.o.z ) > 0.01f || fabsf( gap( f, q.o, h ) ) > k_eps ||
+			     step * ( travel < 0.f ? -1.f : 1.f ) < 0.5f * fabsf( travel ) * w.dt )
+				return false;
+			prev = q;
+		}
+		return true;
 	}
 
 	/* the crossing tick from state s ( from( ) puts the engine there ): coast first ( a hold off the float grid needs no press ), then the closing speed
@@ -995,17 +1022,16 @@ namespace n_es
 
 	struct in_t {
 		bool advanced = false;
+		bool ebanat = true, jump_exit = false;
 		bool autostrafe = false;
 		float range = 96.f, reach = 6.f, turn = 0.f;
 		bool takeover = false; /* edgebug's option: only a pin START we never sent ( an eb end ) or our own chain */
 		bool eb_guide = false; /* edgebug's guide: one pin then the drop ( no ride, no lift ), never holds off or brakes ( H / V ) */
 		bool stance   = true;  /* "auto crouch": off = your stance kept ( no U lift, T flip, Q stand up ) */
 		bool duck_key = false; /* your duck key this cmd: stance off flies only while it matches the START stance */
-		/* "avoid speed loss": a pin costing over half your speed sits out unless your keys ( wx, wy: world wish off raw forward / side ) push at it */
 		bool avoid_loss = false;
 		float wx = 0.f, wy = 0.f;
-		/* your WASD down ( user 11-29 "dont break the moment you hit a movement key" ): guide ticks fly `user` ( the move your keys make, world yaw )
-		   while a plan still holds from its END, hold offs hand back. arrival / pin / ride / stance ticks stay ours */
+		// Advanced uses the raw world-space wish before autostrafe.
 		bool keys = false;
 		mv_t user{ };
 		/* "texture bug after": your own key, a ledge pin this fall = its wall under the top is texture bug's ( mem_t::tb_chain ) */
@@ -1018,7 +1044,7 @@ namespace n_es
 	};
 	/* edge surf > texture bug ( mem_t::tb_chain ): an owned tick a proven texture bug pin may take = a guide press, a hold, the drop. never a
 	   pin, its arrival ( A: the pin is proven for the next tick ) or a stance change mid plan ( U / T / Q ) */
-	inline bool chain_yields( const out_t& r ) { return r.own && !r.pin && r.act != 'A' && r.act != 'U' && r.act != 'T' && r.act != 'Q'; }
+	inline bool chain_yields( const out_t& r ) { return r.own && !r.pin && r.act != 'J' && r.act != 'A' && r.act != 'U' && r.act != 'T' && r.act != 'Q'; }
 	struct bad_t {
 		edge_t e{ };
 		bool duck = false;
@@ -1130,6 +1156,56 @@ namespace n_es
 		return true;
 	}
 
+	// A steep brush can continuously support a slide even when an open lip
+	// cannot. Verify actual contact and travel, without counting an edge catch.
+	template < class W >
+	bool glide( W& w, const st_t& s, const in_t& in, mv_t& move )
+	{
+		if ( !in.advanced || in.eb_guide || in.takeover || s.duck != in.duck_key ||
+		     fabsf( s.v.z ) > 45.f || w.sims_left( ) < 5 )
+			return false;
+		const hull_t h = w.hull( s.duck );
+		hit_t hit;
+		w.trace( s.o, mk( s.o.x, s.o.y, s.o.z - 2.f ), h.mins, h.maxs, hit );
+		if ( hit.frac >= 1.f || hit.start_solid || hit.moves || hit.ladder || hit.n.z < 0.18f || hit.n.z >= 0.7f )
+			return false;
+
+		const float yaw = atan2f( hit.n.y, hit.n.x );
+		const v3 axis = mk( -sinf( yaw ), cosf( yaw ), 0.f );
+		const auto along_face = [ & ]( const v3& v ) { return v.x * axis.x + v.y * axis.y; };
+		const float speed = along_face( s.v );
+		if ( fabsf( speed ) < 30.f )
+			return false;
+		const float sign = speed < 0.f ? -1.f : 1.f;
+		const float wish = in.keys ? in.user.wish * sinf( in.user.yaw / k_rad - yaw ) : 0.f;
+		const bool braking = in.ebanat && !in.avoid_loss && sign * wish < -1.f;
+		for ( int i = braking ? 0 : 1; i < 2; ++i ) {
+			const mv_t candidate{ yaw * k_rad + 180.f + ( i == 0 ? 2.f * sign : 0.f ), k_wish_max, s.duck };
+			w.reset( );
+			st_t prev = s;
+			// A 128-tick approach can spend two ticks reaching the plane.
+			int supported = 0;
+			for ( int j = 0; j < 5; ++j ) {
+				if ( w.sims_left( ) <= 2 )
+					return false;
+				const st_t q = w.sim( candidate );
+				if ( q.ground || !q.walk || q.duck != s.duck ||
+				     fabsf( q.o.z - s.o.z ) > 1.f || sign * along_face( q.v ) < 0.85f * fabsf( speed ) ||
+				     sign * ( along_face( q.o ) - along_face( prev.o ) ) < 0.5f * fabsf( speed ) * w.dt )
+					break;
+				if ( q.v.z <= prev.v.z + 2.f * w.pin + 0.5f ) {
+					if ( supported || j >= 2 )
+						break;
+				} else if ( ++supported == 3 ) {
+					move = candidate;
+					return true;
+				}
+				prev = q;
+			}
+		}
+		return false;
+	}
+
 	/* one cmd. START is the engine's, the move it returns is flown as is ( its sim proved it ) */
 	template < class W >
 	out_t tick( W& w, mem_t& m, const int cmd_no, const in_t& in )
@@ -1159,7 +1235,14 @@ namespace n_es
 		/* our own proven prop pin may END a hair off the pin's vz ( k_vz_near ): its START rides like an exact one ( the drop E ). read as a fresh
 		   fall it either returned here or crossed at f0 0: the ledge that just pinned got a miss mark and a 1 tick shove out */
 		const float pin_tol = sent0 && face0.prop ? k_vz_near : 1e-3f;
-		if ( !s.walk || s.ground || s.v.z > w.pin + pin_tol )
+		if ( !s.walk || s.ground )
+			return r;
+		if ( !own0 && !m.tb_chain && glide( w, s, in, r.mv ) ) {
+			r.own = true;
+			m.act = r.act = 'G';
+			return r;
+		}
+		if ( s.v.z > w.pin + pin_tol )
 			return r;
 		const bool riding0 = fabsf( s.v.z - w.pin ) < pin_tol;
 		if ( in.takeover && !own0 && !riding0 )
@@ -1366,18 +1449,6 @@ namespace n_es
 			}
 			ok[ i ] = true;
 		}
-		/* owned / flyable, then the ledge you land on unless braked ( beside closing ), then the least speed lost: within 2 u/s of the class's
-		   least = a tie ( one band, no chain ), then the nearest. a top you are over ( you land on it first ) and a ride stay in the band: k decides.
-		   nearest = the plane closest either side: over a slab its two faces share the crossing, gap -8 is the one you run out over, gap -88 the far
-		   side ( lab over the top 30 u/s out: the far face won the tie, no plan there, every ledge handed off ) */
-		/* avoid speed loss ( user 11-28: a perpendicular ledge right under you stopped all your speed ): heading > 60 deg off the face line = the pin
-		   kills over half your speed, out unless already ours / riding or your keys push at that face ( >= 1/4 of your wish toward it ) */
-		if ( in.avoid_loss && vxy > 50.f ) {
-			const float wl = sqrtf( in.wx * in.wx + in.wy * in.wy );
-			for ( int i = 0; i < nc; ++i )
-				if ( ok[ i ] && !ev[ i ].mine && !ev[ i ].riding && ev[ i ].loss > 0.5f * vxy && !( wl > 1.f && -( in.wx * c[ i ].n.x + in.wy * c[ i ].n.y ) >= 0.25f * wl ) )
-					ok[ i ] = false;
-		}
 		/* a ledge that ends before you get there sits out ( picked only when nothing else is there: hands off, why=e ) */
 		bool live = false;
 		for ( int i = 0; i < nc; ++i )
@@ -1386,6 +1457,17 @@ namespace n_es
 		if ( live )
 			for ( int i = 0; i < nc; ++i )
 				ok[ i ] = ok[ i ] && !( gone[ i ] && !ev[ i ].alt );
+		// Prefer a reachable upper crossing before considering ownership of
+		// a lower one. Once riding, stay on the current contact.
+		float first_top = -FLT_MAX;
+		if ( !riding0 && !in.eb_guide && !in.takeover ) {
+			for ( int i = 0; i < nc; ++i )
+				if ( ok[ i ] && ev[ i ].fly && fabsf( ev[ i ].g ) <= in.reach && !gone[ i ] )
+					first_top = std::max( first_top, c[ i ].top );
+			for ( int i = 0; i < nc; ++i )
+				if ( ok[ i ] && c[ i ].top + k_ztol < first_top )
+					ok[ i ] = false;
+		}
 		int best = -1;
 		for ( int i = 0; i < nc; ++i )
 			if ( ok[ i ] && ( best < 0 || ev[ i ].score > ev[ best ].score || ( ev[ i ].score == ev[ best ].score && ev[ i ].danger < ev[ best ].danger ) ) )
@@ -1456,10 +1538,14 @@ namespace n_es
 			          s.o.z, e.loss, nc );
 			w.note( act, buf );
 		};
+		const bool steering = in.advanced && in.ebanat && in.keys && !in.eb_guide && !in.takeover;
+		const float intent = steering ? in.user.wish * sinf( in.user.yaw / k_rad - atan2f( f.n.y, f.n.x ) ) : 0.f;
+		const float tangent = along( f, s.v );
+		const float brake = !in.avoid_loss && intent * tangent < 0.f ? std::min( fabsf( tangent ) * 0.25f, fabsf( intent ) * w.k_acc * ( s.duck ? k_duck_crop : 1.f ) ) : 0.f;
 		const auto own = [ & ]( const char act, const mv_t& mv, const bool pin ) {
 			r.own      = true;
 			r.pin      = pin;
-			r.mv       = pin && in.autostrafe ? strafe_pin( w, f, h, s, mv ) : mv;
+			r.mv       = pin && act != 'R' && ( in.autostrafe || brake > 0.01f ) ? strafe_pin( w, f, h, s, mv, brake ) : mv;
 			r.act      = act;
 			m.own      = true;
 			m.face     = f;
@@ -1602,6 +1688,16 @@ namespace n_es
 		};
 
 		if ( e.riding ) {
+			if ( in.advanced && !in.eb_guide && w.sims_left( ) > 24 ) {
+				const mv_t coast{ 0.f, 0.f, s.duck };
+				const mv_t skim = press( w, f, e.cl, 0.f, s.duck );
+				for ( const mv_t& candidate : { steering ? keys_mv : coast, skim, press( w, f, e.cl, 30.f, s.duck ) } ) {
+					if ( w.sims_left( ) <= 18 )
+						break;
+					if ( holds_line( w, f, h, s, candidate ) )
+						return own( 'R', candidate, true );
+				}
+			}
 			mv_t mv, lift;
 			bool can_lift = false;
 			const bool diagonal = fabsf( f.n.x ) <= 0.9999f && fabsf( f.n.y ) <= 0.9999f;
@@ -1644,6 +1740,24 @@ namespace n_es
 						can_lift = true;
 						break;
 					}
+				}
+			}
+			// Keep the second catch. At the end, release jump for the
+			// landing command so the next ground tick can press it again.
+			if ( in.jump_exit && !can_lift && sent0 && !in.eb_guide ) {
+				for ( float inset : { .25f, .05f, .01f } ) {
+					if ( w.sims_left( ) <= 1 )
+						break;
+					const auto land = press( w, f, e.cl, ( e.g + inset ) / w.dt, s.duck );
+					w.reset( );
+					const auto q = w.sim( land );
+					if ( !q.walk || !q.ground || fabsf( q.o.z - f.top ) >= .1f || w.sims_left( ) <= 0 ||
+					     ( in.avoid_loss && speed_xy( q.v ) + .001f < vxy ) )
+						continue;
+					const auto launch = w.sim( { 0.f, 0.f, s.duck, true } );
+					if ( launch.walk && !launch.ground && launch.v.z > 100.f && launch.o.z > q.o.z &&
+					     ( !in.avoid_loss || speed_xy( launch.v ) + .001f >= vxy ) )
+						return own( 'J', land, false );
 				}
 			}
 			if ( !in.eb_guide && find_pin( w, f, h, s, [ & ] { w.reset( ); }, e.u, mv, in.advanced && diagonal ? 2 : 0, in.advanced ) )
@@ -1797,10 +1911,29 @@ namespace n_es
 		mv_t mv = guide_mv( e.act, e.v, auth, s.duck );
 		if ( w.sims_left( ) <= 0 )
 			return let_go( 's' );
+		// Try the player's wish first, then bend it toward the guide only as far
+		// as needed. Keep the final approach and its verified crossing intact.
+		if ( steering && e.k > k_keys_kc ) {
+			const bool accelerating = in.autostrafe && intent * tangent > 0.f;
+			if ( !accelerating && keys_keep( ) )
+				return own( 'W', keys_mv, false );
+			if ( !accelerating && fabsf( intent ) > 1.f ) {
+				const float bend = std::remainder( mv.yaw - keys_mv.yaw, 360.f );
+				for ( float fraction : { 0.125f, 0.25f, 0.5f, 0.75f } ) {
+					if ( w.sims_left( ) <= 4 )
+						break;
+					const mv_t trial{ keys_mv.yaw + fraction * bend, keys_mv.wish + fraction * ( mv.wish - keys_mv.wish ), s.duck };
+					w.reset( );
+					const st_t q = w.sim( trial );
+					if ( q.duck == s.duck && ( along( f, q.v ) - along( f, s.v ) ) * intent > 0.f && plan_end( q, false ) )
+						return own( 'W', trial, false );
+				}
+			}
+		}
 		// Once lined up, alternate outward and inward presses while there
 		// is still time to settle. Leave the arrival and crossing untouched.
 		const float travel = along( f, s.v );
-		if ( in.autostrafe && e.k >= 3 && e.g > 0.f && fabsf( travel ) > 30.f ) {
+		if ( in.autostrafe && brake <= 0.01f && e.k >= 3 && e.g > 0.f && fabsf( travel ) > 30.f ) {
 			const float cap = std::min( w.max_speed, k_wish_max * ( s.duck ? k_duck_crop : 1.f ) );
 			// A reversal changes closing by twice the swing. Aim for 30 u/s
 			// of change, leaving some braking room when acceleration is lower.

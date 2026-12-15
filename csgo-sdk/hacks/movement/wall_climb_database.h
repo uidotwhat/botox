@@ -72,6 +72,10 @@ namespace n_wall_climb::database
 		}
 	};
 
+	// Measured 64-tick crossing, also replayed by the finder before saving.
+	inline const point_t mirage_mid{ { -911.214966f, -265.690094f, -54.40448f }, { -911.254028f, -269.596161f, -56.8146362f },
+	                                 { .999950051f, -.00999950059f, 0.f }, { .676606f, false }, -924.673889f, source_t::scan };
+
 	struct pending_t {
 		int cmd = -1;
 		point_t point{ };
@@ -210,11 +214,8 @@ namespace n_wall_climb::database
 			// A stock Mirage running contact reproduced on the dedicated
 			// server. Use as an approach hint only, never add a marker or
 			// skip prediction when a local scan missed the narrow seam.
-			if ( !best && map == "de_mirage" ) {
-				static const point_t mid{ { -911.214966f, -265.690094f, -54.40448f }, { -911.254028f, -269.596161f, -56.8146362f },
-				                          { .999950051f, -.00999950059f, 0.f }, { .676606f, false }, -924.673889f, source_t::scan };
-				consider( mid );
-			}
+			if ( !best && map == "de_mirage" )
+				consider( mirage_mid );
 			return best;
 		}
 

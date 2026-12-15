@@ -53,6 +53,8 @@ float es_max_speed( c_base_entity* local )
 
 static int g_edge_surf_latch_cmd = -1;
 int g_edge_surf_pin_cmd          = -1;
+static int s_jump_cmd = -1;
+static bool s_jump_duck = false;
 
 bool edge_surf_latched( const c_user_cmd* cmd )
 {
@@ -65,6 +67,17 @@ extern bool g_air_align_ledge;
 static bool edge_surf_key_down( )
 {
 	return GET_VARIABLE( g_variables.m_edge_surf, bool ) && !g_ctx.m_eject_restoring && g_input.check_input( &GET_VARIABLE( g_variables.m_edge_surf_key, key_bind_t ) );
+}
+
+bool edge_surf_exit_jump( c_user_cmd* cmd )
+{
+	if ( !cmd || s_jump_cmd != cmd->m_command_number || !edge_surf_key_down( ) ||
+	     !GET_VARIABLE( g_variables.m_edge_surf_allow_jump, bool ) || !( g_movement.m_user_buttons_raw & in_jump ) )
+		return false;
+	cmd->m_forward_move = cmd->m_side_move = 0.f;
+	cmd->m_buttons &= ~( in_forward | in_back | in_moveleft | in_moveright | in_duck );
+	cmd->m_buttons |= in_jump | ( s_jump_duck ? in_duck : 0 );
+	return true;
 }
 
 bool edge_surf_armed( )
@@ -112,7 +125,7 @@ void edge_surf_final_stamp( c_user_cmd* cmd )
 {
 	/* in_speed = walk: CheckParameters scales maxspeed under 155 u/s ( cs_gamemovement.cpp ), the pin's wish cap. lua can set it after us
 	   ( pack finish_command guards it too ) */
-	constexpr int k_keys = in_forward | in_back | in_moveleft | in_moveright | in_duck | in_speed;
+	constexpr int k_keys = in_forward | in_back | in_moveleft | in_moveright | in_duck | in_speed | in_jump;
 	if ( !cmd || s_es_sent.cmd != cmd->m_command_number )
 		return;
 	const auto wish = []( const float fwd, const float side, const float yaw ) {
@@ -219,6 +232,8 @@ namespace
 			c.m_buttons &= ~( in_forward | in_back | in_moveleft | in_moveright | in_jump | in_duck );
 			if ( m.duck )
 				c.m_buttons |= in_duck;
+			if ( m.jump )
+				c.m_buttons |= in_jump;
 			c.m_forward_move = m.wish;
 			c.m_side_move    = 0.f;
 			if ( m.wish > 0.f )
@@ -445,6 +460,8 @@ bool edge_surf_online( c_user_cmd* cmd, bool& pinned, bool& held )
 		return off( "dt" );
 	n_es::in_t in;
 	in.advanced = edge_surf_key_down( ) && !eb_guide && GET_VARIABLE( g_variables.m_edge_surf_advanced, bool );
+	in.ebanat = in.advanced && GET_VARIABLE( g_variables.m_edge_surf_ebanat, bool );
+	in.jump_exit = edge_surf_key_down( ) && GET_VARIABLE( g_variables.m_edge_surf_allow_jump, bool ) && ( g_movement.m_user_buttons_raw & in_jump );
 	in.autostrafe = !eb_guide && ( edge_surf_key_down( ) || esurf ) && GET_VARIABLE( g_variables.m_edge_surf_autostrafe, bool );
 	w.advanced = in.advanced;
 	in.range    = std::clamp( GET_VARIABLE( g_variables.m_edge_surf_range, float ), 8.f, 512.f );
@@ -465,7 +482,8 @@ bool edge_surf_online( c_user_cmd* cmd, bool& pinned, bool& held )
 		in.keys = edge_surf_key_down( ) && !g_air_align_owns && ( f != 0.f || sm != 0.f );
 		if ( in.keys ) {
 			const float b = deg2rad( g_texturebug.m_input_yaw ), uf = g_texturebug.m_input_forward, us = g_texturebug.m_input_side;
-			const float ux = uf * std::cosf( b ) + us * std::sinf( b ), uy = uf * std::sinf( b ) - us * std::cosf( b );
+			const float ux = in.ebanat ? in.wx : uf * std::cosf( b ) + us * std::sinf( b );
+			const float uy = in.ebanat ? in.wy : uf * std::sinf( b ) - us * std::cosf( b );
 			in.user.yaw  = rad2deg( std::atan2f( uy, ux ) );
 			in.user.wish = std::min( std::sqrtf( ux * ux + uy * uy ), n_es::k_wish_max );
 			in.keys      = in.user.wish > 0.f;
@@ -473,7 +491,28 @@ bool edge_surf_online( c_user_cmd* cmd, bool& pinned, bool& held )
 	}
 	/* "texture bug after": your own key only ( eb paths + air align's ledge handoff end at their pin ) */
 	in.chain            = GET_VARIABLE( g_variables.m_edge_surf_texture_bug, bool ) && edge_surf_key_down( );
+	// Check the command as sent, including crouch changes and auto-strafe.
+	const bool guard = in.avoid_loss && !in.eb_guide;
+	if ( guard )
+		++n_tb::s_sim_reserve;
 	const n_es::out_t r = n_es::tick( w, s_mem, cmd->m_command_number, in );
+	if ( guard ) {
+		--n_tb::s_sim_reserve;
+		if ( r.own ) {
+			w.reset( );
+			const float before = start.m_velocity.length_2d( );
+			const bool safe = n_tb::sims_left( ) > 0 && n_es::speed_xy( w.sim( r.mv ).v ) + .001f >= before;
+			w.reset( );
+			if ( !safe ) {
+				s_mem.next_ok = s_mem.sent_pin = s_mem.tb_chain = false;
+				return off( "speed" );
+			}
+		}
+	}
+	if ( r.own && r.act == 'J' ) {
+		s_jump_cmd = cmd->m_command_number + 1;
+		s_jump_duck = r.mv.duck;
+	}
 	s_chain_now         = in.chain && s_mem.tb_chain;
 	s_yields_now        = n_es::chain_yields( r );
 	w.reset( );

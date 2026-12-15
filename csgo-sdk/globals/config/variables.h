@@ -1523,6 +1523,9 @@ namespace n_variables
 		ADD_VARIABLE( bool, m_edge_surf_advanced, false );
 		ADD_VARIABLE( bool, m_edge_surf_autostrafe, false );
 		ADD_VARIABLE( key_bind_t, m_edge_surf_key, key_bind_t( 0, 1 ) );
+		ADD_VARIABLE( bool, m_edge_surf_smoothness, false );
+		ADD_VARIABLE( bool, m_edge_surf_ebanat, true );
+		ADD_VARIABLE( bool, m_edge_surf_allow_jump, false );
 		ADD_VARIABLE( float, m_edge_surf_range, 96.f );
 		ADD_VARIABLE( float, m_edge_surf_reach, 6.f );
 		ADD_VARIABLE( float, m_edge_surf_delta_strafe, 0.f );

@@ -27,6 +27,7 @@ extern bool g_air_align_tb;
 extern bool g_air_align_owns;
 /* edge surf = own feature ( edge_surf.cpp ): true = it owns this cmd, held = nothing after tb may rewrite it */
 bool edge_surf_online( c_user_cmd* cmd, bool& pinned, bool& held );
+bool edge_surf_exit_jump( c_user_cmd* cmd );
 void edge_surf_skip( const c_user_cmd* cmd, const char* why );
 extern bool g_edge_surf_active;
 /* edge surf > texture bug ( "texture bug after" ): chain = the edge surf key arms texture bug this cmd ( a ledge pin this fall ), yields = the
@@ -159,7 +160,7 @@ void n_texturebug::impl_t::on_create_move( c_user_cmd* cmd )
 		s_budget_live = false;
 		return;
 	}
-	if ( ( g_prediction.backup_data.m_flags & fl_onground ) && tb_jump_trick_key( ) ) {
+	if ( ( g_prediction.backup_data.m_flags & fl_onground ) && ( edge_surf_exit_jump( cmd ) || tb_jump_trick_key( ) ) ) {
 		edge_surf_skip( cmd, "jump" );
 		m_hit = m_hs_hit = m_owns_cmd = false;
 		s_budget_live = false;

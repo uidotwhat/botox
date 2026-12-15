@@ -598,6 +598,25 @@ def ticket_scan(lab, driver):
                 raise RuntimeError("The repeated Ticket scan produced different landings")
 
 
+def catwalk_routes(lab, driver, relief, count):
+    # Distinguish the approach coordinate from the actual landing.
+    for site, origin in [(2, (-202.65, -540.33, -171.76)), (0, (-505.30, -541.17, -205.07))]:
+        p, plane, _, _ = FACES[site]
+        tangent = (-plane[1], plane[0])
+        cases = list(approaches(site, count=count, crossing_offset=(origin[0]-p[0])/tangent[0]))
+        if site == 0:
+            # Run toward negative X. Cross the reference on the control tick.
+            for case in cases:
+                old = case.speed
+                case.speed = -abs(old)
+                case.job.origin = shift(case.job.origin, tangent, (2*old-case.speed)/64)
+                case.job.velocity = (*[case.speed*v for v in tangent], case.job.velocity[2])
+        print("Catwalk", origin, flush=True)
+        result = report(lab, cases, 24, driver, origin, relief, oblique=True)
+        if result["running"] != count:
+            raise RuntimeError(f"Missed running catch near {origin}")
+
+
 def mid_approach(count, ticks=16):
     # Begin above the contact at the reported Y. Vary lateral offset,
     # approach velocity and gap, holding the vertical arrival phase fixed.
@@ -634,6 +653,7 @@ def main():
     mode.add_argument("--repeat-grid", action="store_true")
     mode.add_argument("--ticket-scan", action="store_true")
     mode.add_argument("--mid-approach", action="store_true")
+    mode.add_argument("--catwalk", action="store_true")
     mode.add_argument("--ground-profile", action="store_true")
     mode.add_argument("--runup", type=int, choices=[0, 1, 2])
     parser.add_argument("--count", type=int, default=500, help="starts per runup, crossing, Ticket or Mid approach")
@@ -660,6 +680,9 @@ def main():
         lab.cvar(f"host_timescale {lab.timescale:g}")
         lab.cvar("sv_airaccelerate 12")
         lab.cvar("sv_gravity 800")
+        if args.catwalk:
+            catwalk_routes(lab, args.driver, relief, args.count)
+            return
         if args.ticket_scan:
             ticket_scan(lab, args.driver)
             return
