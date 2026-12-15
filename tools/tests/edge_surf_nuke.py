@@ -153,20 +153,21 @@ def steer(lab, rate):
     velocity = (0, 262.5, vz)
     with ExitStack() as stack:
         cases = {}
-        for advanced in (0,1):
+        # Basic, advanced steering, advanced without steering, steering + Space.
+        for mode in (0,1,2,3):
             for yaw in (90,-90,-45):
                 proc = stack.enter_context(subprocess.Popen(
                     [ROOT/'build/edge_surf_repeat.exe','--mirage'], stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE, text=True))
-                cases[f'{advanced}_{yaw}'] = (proc, [], [])
+                cases[f'{mode}_{yaw}'] = (proc, [], [])
         data = {}
         for t in range(1,steps+2):
             jobs = []
             for name,(proc,cmds,actions) in cases.items():
                 state = data[name][-1] if data else None
                 o,v = (state.o,state.v) if state else (origin,velocity)
-                advanced,yaw = name.split('_')
-                print(rate,t,advanced,yaw,*o,*v,file=proc.stdin,flush=True)
+                mode,yaw = name.split('_')
+                print(rate,t,mode,yaw,*o,*v,file=proc.stdin,flush=True)
                 act,wish,angle = proc.stdout.readline().split()
                 actions.append(act)
                 cmds.append(Cmd(float(wish),yaw=float(angle)))
@@ -177,6 +178,8 @@ def steer(lab, rate):
             caught = not end.on_ground and abs(end.vz+400/rate)<.001 and abs(end.o[2]+108.96875)<.06
             print(rate,name,''.join(actions), 'catch', caught, 'end',end.o,end.v)
             assert caught
+            if not name.startswith('1_'):
+                assert end.xy + .001 >= velocity[1]
         assert data['1_-90'][-1].v[1] < data['1_-45'][-1].v[1] < data['1_90'][-1].v[1]
 
 

@@ -491,24 +491,7 @@ bool edge_surf_online( c_user_cmd* cmd, bool& pinned, bool& held )
 	}
 	/* "texture bug after": your own key only ( eb paths + air align's ledge handoff end at their pin ) */
 	in.chain            = GET_VARIABLE( g_variables.m_edge_surf_texture_bug, bool ) && edge_surf_key_down( );
-	// Check the command as sent, including crouch changes and auto-strafe.
-	const bool guard = in.avoid_loss && !in.eb_guide;
-	if ( guard )
-		++n_tb::s_sim_reserve;
 	const n_es::out_t r = n_es::tick( w, s_mem, cmd->m_command_number, in );
-	if ( guard ) {
-		--n_tb::s_sim_reserve;
-		if ( r.own ) {
-			w.reset( );
-			const float before = start.m_velocity.length_2d( );
-			const bool safe = n_tb::sims_left( ) > 0 && n_es::speed_xy( w.sim( r.mv ).v ) + .001f >= before;
-			w.reset( );
-			if ( !safe ) {
-				s_mem.next_ok = s_mem.sent_pin = s_mem.tb_chain = false;
-				return off( "speed" );
-			}
-		}
-	}
 	if ( r.own && r.act == 'J' ) {
 		s_jump_cmd = cmd->m_command_number + 1;
 		s_jump_duck = r.mv.duck;

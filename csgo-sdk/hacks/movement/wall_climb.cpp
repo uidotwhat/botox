@@ -1,5 +1,6 @@
 #include "wall_climb.h"
 #include "wall_climb_advanced.h"
+#include "mirage_lip.h"
 #include "wall_climb_database.h"
 #include "wall_climb_scan.h"
 #include "movement_internal.h"
@@ -481,7 +482,7 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 	const bool free_mode = GET_VARIABLE( g_variables.m_wall_climb_free_mode, bool );
 	const bool steering = free_mode && ( g_movement.m_user_forward_move_raw != 0.f || g_movement.m_user_side_move_raw != 0.f );
 	// Key-up must not re-enable the manual mode's walk-to-spot or seam steering.
-	const bool advanced_on = GET_VARIABLE( g_variables.m_wall_climb_advanced, bool ) || free_mode;
+	bool advanced_on = GET_VARIABLE( g_variables.m_wall_climb_advanced, bool ) || free_mode;
 	if ( advanced_on ) {
 		m_steer.valid = m_steer.steer = false;
 		m_holding = false;
@@ -659,6 +660,26 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 	float raw_x, raw_y;
 	world_wish( cmd->m_view_point.m_y, g_movement.m_user_forward_move_raw, g_movement.m_user_side_move_raw, raw_x, raw_y );
 	const float raw_length = std::hypot( raw_x, raw_y );
+	// Use the measured Mid approach only while the bind is held against
+	// this face. A running pass or steering away still belongs to the player.
+	bool mid_lip = false;
+	if ( ipt == lip::dt && lip::in_region( origin.m_x, origin.m_y, origin.m_z ) && xy < 100.f && raw_x <= .25f * raw_length ) {
+		const char* map = g_interfaces.m_engine_client->get_level_name_short( );
+		if ( map && std::strcmp( map, "de_mirage" ) == 0 ) {
+			// The tilted lower part can turn the hull away by more than
+			// near_face permits just before the landing.
+			trace_t t{};
+			ray_t ray( origin, origin - c_vector( 2.f, 0.f, 0.f ), mins, maxs );
+			g_interfaces.m_engine_trace->trace_ray( ray, mask_playersolid, &filter, &t );
+			if ( t.did_hit( ) && !t.m_start_solid && t.m_plane.m_normal.m_x > .98f &&
+			     !( t.m_hit_entity && t.m_hit_entity->is_player( ) ) ) {
+				wall_tr = t;
+				wall_tr.m_plane.m_distance = n_tb::hull_plane_dist( t, mins, maxs );
+				mid_lip = true;
+				advanced_on = true;
+			}
+		}
+	}
 	const auto advanced_wall = [ & ] {
 		// A low strip can see the wall below a protruding lamp, trim or
 		// arch. The actual catch still has to work with the full player hull.
@@ -775,7 +796,7 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 	// pinned off the touch range ( an exit or your keys left a lip edge pin 0.18u out ): still exit it
 	// in solid every trace starts solid = no wall seen ( before: return, your keys froze you till CheckStuck )
 	bool far_pin = false, frozen = false;
-	if ( !( advanced_on ? advanced_wall( ) : find_wall( k_contact, true ) ) ) {
+	if ( !mid_lip && !( advanced_on ? advanced_wall( ) : find_wall( k_contact, true ) ) ) {
 		m_holding = false;
 		botox_dbg_log( "WC NO FACE cmd=%d start=%.9g,%.9g,%.9g velocity=%.9g,%.9g,%.9g ground=%d raw=%.3f,%.3f",
 			cmd->m_command_number, origin.m_x, origin.m_y, origin.m_z, start_vel.m_x, start_vel.m_y, start_vel.m_z, on_ground, raw_x, raw_y );
@@ -842,7 +863,7 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 	const c_vector wall_n   = wall_tr.m_plane.m_normal;
 	const bool disp_wall    = wall_tr.m_disp_flags != 0 ||
 	                          ( wall_tr.surface.m_name && std::strstr( wall_tr.surface.m_name, "displacement" ) );
-	const float wall_yaw    = rad2deg( std::atan2f( -wall_n.m_y, -wall_n.m_x ) );
+	const float wall_yaw    = mid_lip ? lip::yaw : rad2deg( std::atan2f( -wall_n.m_y, -wall_n.m_x ) );
 
 	static auto sv_airaccelerate = g_interfaces.m_convar->find_var( "sv_airaccelerate" );
 	static auto sv_jump_impulse  = g_interfaces.m_convar->find_var( "sv_jump_impulse" );
@@ -1549,9 +1570,22 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 					cmd->m_command_number, sims, next, m.into, m.duck, m.keys, q.x, q.y, q.z, q.gap, q.along, q.vz, q.ground, q.walk );
 			return true;
 		};
-		const auto selected = advanced::search( input,
-		    [ & ]( auto m, auto& q ) { return probe( m, q, false ); },
-		    [ & ]( auto m, auto& q ) { return probe( m, q, true ); }, recheck_only );
+		advanced::result_t selected{};
+		if ( mid_lip && !as_steers && !recheck_only && fr_acc > .001f ) {
+			const float gravity = sv_gravity ? sv_gravity->get_float( ) : 800.f;
+			const auto aim = on_ground ? advanced::move_t{} :
+			    lip::guide( origin.m_x, origin.m_y, origin.m_z, start_vel.m_x, start_vel.m_y, start_vel.m_z, fr_acc, gravity );
+			advanced::state_t q{};
+			if ( probe( aim, q, false ) && q.walk && ( !on_ground || ( !q.ground && q.vz > 100.f ) ) ) {
+				selected = { aim, q, true, q.ground, 1 };
+				botox_dbg_log( "WC MID cmd=%d jump=%d land=%d y=%.5f z=%.5f into=%.4f side=%.4f",
+				               cmd->m_command_number, on_ground, q.ground, q.y, q.z, aim.into, aim.side );
+			}
+		}
+		if ( !selected.valid )
+			selected = advanced::search( input,
+			    [ & ]( auto m, auto& q ) { return probe( m, q, false ); },
+			    [ & ]( auto m, auto& q ) { return probe( m, q, true ); }, recheck_only );
 		botox_dbg_log( "WC SEARCH cmd=%d dt=%.9g n=%.9g,%.9g,%.9g plane=%.9g gap=%.9g ulp=%.9g closing=%.6f along=%.6f duck=%d planned=%d lipOnly=%d repeat=%d probes=%d cut=%d valid=%d setup=%d landed=%d into=%.9g duckOut=%d keys=%d endGap=%.9g endZ=%.9g vz=%.9g",
 			cmd->m_command_number, ipt, nx, ny, wall_n.m_z, wall_tr.m_plane.m_distance, input.start.gap, grid, input.start.closing, input.start.along,
 			start_ducking, input.planned, recheck_only, repeat, selected.probes, was_cut, selected.valid, selected.setup, selected.landed,

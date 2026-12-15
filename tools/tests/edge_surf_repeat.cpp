@@ -177,9 +177,9 @@ int mirage_driver( )
 	w.edge.d = -760.f;
 	w.edge.top = -109.f;
 	auto& s = w.begin;
-	int rate, cmd, advanced;
+	int rate, cmd, mode;
 	float yaw;
-	while ( scanf( "%d%d%d%f%f%f%f%f%f%f", &rate, &cmd, &advanced, &yaw, &s.o.x, &s.o.y, &s.o.z, &s.v.x, &s.v.y, &s.v.z ) == 10 ) {
+	while ( scanf( "%d%d%d%f%f%f%f%f%f%f", &rate, &cmd, &mode, &yaw, &s.o.x, &s.o.y, &s.o.z, &s.v.x, &s.v.y, &s.v.z ) == 10 ) {
 		if ( cmd == 1 )
 			memory = { };
 		w.count = 0;
@@ -188,7 +188,10 @@ int mirage_driver( )
 		w.k_acc = 12.f * w.dt;
 		s.walk = true;
 		in_t in;
-		in.advanced = advanced != 0;
+		in.advanced = mode != 0;
+		in.ebanat = mode == 1 || mode == 3;
+		in.avoid_loss = mode != 1;
+		in.jump_exit = mode == 3;
 		in.autostrafe = in.keys = true;
 		in.stance = false;
 		in.user = { yaw, 450.f, false };

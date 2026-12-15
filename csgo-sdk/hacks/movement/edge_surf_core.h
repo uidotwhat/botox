@@ -1449,6 +1449,12 @@ namespace n_es
 			}
 			ok[ i ] = true;
 		}
+		// Reject head-on stops before choosing a face. Losing an already
+		// verified approach on the last tick sends the player over the edge.
+		if ( in.avoid_loss && !in.eb_guide && vxy > 50.f )
+			for ( int i = 0; i < nc; ++i )
+				if ( ok[ i ] && !ev[ i ].mine && !ev[ i ].riding && ev[ i ].loss > .5f * vxy )
+					ok[ i ] = false;
 		/* a ledge that ends before you get there sits out ( picked only when nothing else is there: hands off, why=e ) */
 		bool live = false;
 		for ( int i = 0; i < nc; ++i )
@@ -1460,7 +1466,7 @@ namespace n_es
 		// Prefer a reachable upper crossing before considering ownership of
 		// a lower one. Once riding, stay on the current contact.
 		float first_top = -FLT_MAX;
-		if ( !riding0 && !in.eb_guide && !in.takeover ) {
+		if ( !own0 && !riding0 && !in.eb_guide && !in.takeover ) {
 			for ( int i = 0; i < nc; ++i )
 				if ( ok[ i ] && ev[ i ].fly && fabsf( ev[ i ].g ) <= in.reach && !gone[ i ] )
 					first_top = std::max( first_top, c[ i ].top );
@@ -1633,7 +1639,8 @@ namespace n_es
 				keys_st = 0;
 				if ( in.keys && e.k > k_keys_kc && w.sims_left( ) > 1 ) {
 					w.reset( );
-					keys_st = plan_end( w.sim( keys_mv ), false ) ? 1 : 0;
+					const st_t q = w.sim( keys_mv );
+					keys_st = ( !in.avoid_loss || speed_xy( q.v ) + .001f >= vxy ) && plan_end( q, false );
 				}
 			}
 			return keys_st == 1;
@@ -1691,7 +1698,7 @@ namespace n_es
 			if ( in.advanced && !in.eb_guide && w.sims_left( ) > 24 ) {
 				const mv_t coast{ 0.f, 0.f, s.duck };
 				const mv_t skim = press( w, f, e.cl, 0.f, s.duck );
-				for ( const mv_t& candidate : { steering ? keys_mv : coast, skim, press( w, f, e.cl, 30.f, s.duck ) } ) {
+				for ( const mv_t& candidate : { steering && !( in.avoid_loss && intent * tangent < 0.f ) ? keys_mv : coast, skim, press( w, f, e.cl, 30.f, s.duck ) } ) {
 					if ( w.sims_left( ) <= 18 )
 						break;
 					if ( holds_line( w, f, h, s, candidate ) )
@@ -1925,7 +1932,8 @@ namespace n_es
 					const mv_t trial{ keys_mv.yaw + fraction * bend, keys_mv.wish + fraction * ( mv.wish - keys_mv.wish ), s.duck };
 					w.reset( );
 					const st_t q = w.sim( trial );
-					if ( q.duck == s.duck && ( along( f, q.v ) - along( f, s.v ) ) * intent > 0.f && plan_end( q, false ) )
+					if ( q.duck == s.duck && ( !in.avoid_loss || speed_xy( q.v ) + .001f >= vxy ) &&
+					     ( along( f, q.v ) - along( f, s.v ) ) * intent > 0.f && plan_end( q, false ) )
 						return own( 'W', trial, false );
 				}
 			}
@@ -1964,7 +1972,17 @@ namespace n_es
 		if ( w.sims_left( ) <= 0 )
 			return let_go( 's' );
 		w.reset( );
-		if ( ok_end( w.sim( mv ) ) )
+		const st_t guided = w.sim( mv );
+		if ( in.avoid_loss && !in.eb_guide && w.sims_left( ) > 0 && speed_xy( guided.v ) + .001f < vxy ) {
+			mv_t alternate;
+			if ( strafe_to( w, f, s, closing( f, guided.v ), alternate ) ) {
+				w.reset( );
+				const st_t q = w.sim( alternate );
+				if ( speed_xy( q.v ) >= vxy && plan_end( q, false ) )
+					return own( 'S', alternate, false );
+			}
+		}
+		if ( ok_end( guided ) )
 			return own( e.act, mv, false );
 		mv = press( w, f, e.cl, 0.f, s.duck );
 		w.reset( );
