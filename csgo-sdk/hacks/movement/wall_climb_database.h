@@ -47,12 +47,17 @@ namespace n_wall_climb::database
 		// Runtime-only. Keep old records on disk so reopening a map can
 		// recheck its geometry without permanently removing user data.
 		bool floor = false;
+		// Older rows only recorded the landing wish. Never invent their entry velocity.
+		pos_t velocity{};
+		float interval = 0.f;
+		bool start_duck = false;
+		bool failed_replay = false;
 
 		bool usable( ) const
 		{
 			// Old scans sometimes started already grounded. Keep these records
 			// on disk but don't guide a jump to one until it is revalidated.
-			return !floor && ( source != source_t::legacy || move.keys || move.into != 0.f || start.dist_sq( land ) > 1.e-8f );
+			return !floor && !failed_replay && ( source != source_t::legacy || move.keys || move.into != 0.f || start.dist_sq( land ) > 1.e-8f );
 		}
 
 		// The player origin is a hull radius away. Project horizontally
@@ -71,10 +76,6 @@ namespace n_wall_climb::database
 			       ( !plane || std::fabs( land.dot( normal ) - *plane ) <= 64.f );
 		}
 	};
-
-	// Measured 64-tick crossing, also replayed by the finder before saving.
-	inline const point_t mirage_mid{ { -911.214966f, -265.690094f, -54.40448f }, { -911.254028f, -269.596161f, -56.8146362f },
-	                                 { .999950051f, -.00999950059f, 0.f }, { .676606f, false }, -924.673889f, source_t::scan };
 
 	struct pending_t {
 		int cmd = -1;
@@ -125,6 +126,7 @@ namespace n_wall_climb::database
 		{
 			return points;
 		}
+		void replay_result( size_t index, bool ok ) { points.at( index ).failed_replay = !ok; }
 		bool current( const char* name ) const
 		{
 			return name && map == name;
@@ -152,7 +154,8 @@ namespace n_wall_climb::database
 					int kind;
 					if ( row >> kind && ( kind == 1 || kind == 2 ) ) {
 						p.source = static_cast< source_t >( kind );
-						row >> p.move.side;
+						if ( row >> p.move.side >> p.velocity.x >> p.velocity.y >> p.velocity.z >> p.start_duck )
+							row >> p.interval;
 					}
 				}
 				if ( p.valid( ) )
@@ -211,11 +214,6 @@ namespace n_wall_climb::database
 			};
 			for ( const auto& p : points )
 				consider( p );
-			// A stock Mirage running contact reproduced on the dedicated
-			// server. Use as an approach hint only, never add a marker or
-			// skip prediction when a local scan missed the narrow seam.
-			if ( !best && map == "de_mirage" )
-				consider( mirage_mid );
 			return best;
 		}
 
@@ -281,8 +279,10 @@ namespace n_wall_climb::database
 					<< ' ' << p.normal.y << ' ' << p.normal.z << ' ' << p.move.into << ' ' << p.move.duck << ' ' << p.move.keys;
 				if ( p.plane ) {
 					out << ' ' << *p.plane << ' ' << static_cast< int >( p.source );
-					if ( p.move.side != 0.f )
+					if ( p.move.side != 0.f || p.interval > 0.f )
 						out << ' ' << p.move.side;
+					if ( p.interval > 0.f )
+						out << ' ' << p.velocity.x << ' ' << p.velocity.y << ' ' << p.velocity.z << ' ' << p.start_duck << ' ' << p.interval;
 				}
 				out << '\n';
 			}

@@ -499,7 +499,8 @@ bool learning( const std::filesystem::path& dir )
 	store_t reload;
 	reload.select( dir, "de_mirage" );
 	const pos_t mid_start{ -910.97f, -244.18f, -31.f }, mid_normal{ .999950051f, -.0099995f, 0 };
-	if ( !reload.vertical_target( mid_start, mid_normal, -48.f, -8.f, 800.f, -125.f ) ||
+	// A map name alone must never supply a target.
+	if ( reload.vertical_target( mid_start, mid_normal, -48.f, -8.f, 800.f, -125.f ) ||
 	     reload.vertical_target( mid_start, mid_normal, -48.f, -8.f, 800.f, 125.f ) ||
 	     reload.vertical_target( mid_start, mid_normal, -48.f, -8.f, 800.f, 0.f ) ||
 	     db.vertical_target( mid_start, mid_normal, -48.f, -8.f, 800.f, -125.f ) )
@@ -572,7 +573,7 @@ bool moving_contacts( const std::filesystem::path& dir )
 	using namespace n_wall_climb::database;
 	using namespace n_wall_climb::scan;
 	const pos_t n{ 1, 0, 0 };
-	const point_t mid{ { 16.002f, 0, 10 }, { 16.00004f, 3.5f, 16.59f }, n, { 1.97f, true }, 0.f, source_t::live };
+	point_t mid{ { 16.002f, 0, 10 }, { 16.00004f, 3.5f, 16.59f }, n, { 1.97f, true }, 0.f, source_t::live };
 	if ( !valid_contact( mid, true ) || valid_contact( mid, false ) )
 		return false;
 	point_t stale{ mid.land, mid.land, n, { 0, true }, 0.f };
@@ -580,6 +581,8 @@ bool moving_contacts( const std::filesystem::path& dir )
 		return false;
 	store_t db;
 	db.select( dir, "moving" );
+	mid.velocity = { 0.f, 224.f, -148.f };
+	mid.interval = 1.f / 64;
 	if ( !db.remember( stale ) || !db.remember( mid ) || !db.save( ) )
 		return false;
 	auto other   = mid;
@@ -589,6 +592,14 @@ bool moving_contacts( const std::filesystem::path& dir )
 		return false;
 	store_t reload;
 	reload.select( dir, "moving" );
+	const auto* saved = reload.nearest( mid.land );
+	if ( !saved || saved->interval != mid.interval || saved->velocity.y != mid.velocity.y )
+		return false;
+	const auto index = static_cast<size_t>( saved - reload.entries( ).data( ) );
+	reload.replay_result( index, false );
+	if ( saved->usable( ) )
+		return false;
+	reload.replay_result( index, true );
 	for ( float sign : { -1.f, 1.f } ) {
 		const auto* chosen = reload.approach( mid.start, { 0.f, sign * 224.f, -148.f }, n, 1.f / 64, false );
 		if ( !chosen || chosen->land.y * sign <= 0.f || chosen->source == source_t::legacy )

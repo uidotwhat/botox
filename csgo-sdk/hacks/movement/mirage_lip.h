@@ -1,49 +1,79 @@
 #pragma once
-#include "wall_climb_advanced.h"
+#include "wall_climb_database.h"
 
 namespace n_wall_climb::lip
 {
-	// Mirage Mid's sloping seam is only about .05 units wide along Y.
-	// Each discrete fall height intersects it at a different point.
-	constexpr float yaw = 179.42706f;
-	constexpr float dt = 1.f / 64.f;
-	inline bool in_region( float x, float y, float z )
+	// Infer the local seam from measured contacts. Flat rows alone
+	// cannot establish a relationship between height and lateral travel.
+	struct line_t {
+		database::pos_t low{}, high{};
+		float face_x{}, face_y{}, tilt{};
+		float yaw( ) const { return std::atan2( tilt, -1.f ) * 57.2957795f; }
+		float at_height( float z ) const { return low.y + ( z - low.z ) * ( high.y - low.y ) / ( high.z - low.z ); }
+	};
+
+	inline bool fit( const database::store_t& store, database::pos_t pos, line_t& line )
 	{
-		return x >= -911.75f && x < -910.35f && y > -302.f && y < -244.f && z > -66.f && z < 22.f;
+		const database::point_t* seed = nullptr;
+		const database::point_t* face = nullptr;
+		float nearest = 24.f;
+		for ( const auto& p : store.entries( ) ) {
+			if ( !p.usable( ) || p.normal.x < .998f || std::fabs( p.land.x - pos.x ) > 1.5f ||
+			     std::fabs( p.land.y - pos.y ) > 48.f || std::fabs( p.land.z - pos.z ) > 85.f )
+				continue;
+			if ( p.normal.y < -.001f && std::fabs( p.normal.z ) < .001f )
+				face = &p;
+			const float distance = std::fabs( p.land.y - pos.y );
+			if ( p.normal.z > .001f && !p.move.duck && distance < nearest ) {
+				nearest = distance;
+				seed = &p;
+			}
+		}
+		if ( !face || !seed )
+			return false;
+		line.face_x = face->land.x;
+		line.face_y = face->land.y;
+		line.tilt = -face->normal.y / face->normal.x;
+		line.low = line.high = seed->land;
+		for ( const auto& p : store.entries( ) ) {
+			const auto d = p.land - seed->land;
+			if ( !p.usable( ) || p.move.duck || p.normal.dot( seed->normal ) < .99999f ||
+			     std::fabs( d.x ) > .5f || std::fabs( d.y ) > 10.f || std::fabs( d.y ) < .5f )
+				continue;
+			const float slope = d.z / d.y;
+			if ( slope < .5f || slope > 1.f )
+				continue;
+			if ( p.land.z < line.low.z )
+				line.low = p.land;
+			if ( p.land.z > line.high.z )
+				line.high = p.land;
+		}
+		return line.high.z - line.low.z > .5f;
 	}
 
-	inline float at_height( float z ) { return -287.99f + ( z + 58.582f ) / .74f; }
-
-	inline advanced::move_t guide( float x, float y, float z, float vx, float vy, float vz, float accel, float gravity )
+	inline advanced::move_t guide( const line_t& line, float dt, float x, float y, float z, float vx, float vy, float vz, float accel, float gravity )
 	{
-		// Avoid pinning on the flat portion above the displacement.
-		const float gap = x + 911.44f - .01f * ( y + 288.f );
+		const float gap = x - line.face_x - line.tilt * ( y - line.face_y );
 		const float close = std::clamp( ( gap - .045f ) / dt, -4.f, 15.f );
-		const float forward = ( z > -33.f || vz > 0.f ) ? std::clamp( close + vx - .01f * vy, -30.f, 30.f ) / accel : .5f / accel;
-		const float home = y < -284.5f ? -288.f : y < -276.5f ? -281.1f : -272.f;
+		const float forward = ( z > line.high.z + 24.f || vz > 0.f ) ? std::clamp( close + vx - line.tilt * vy, -30.f, 30.f ) / accel : .5f / accel;
+		const float home = ( line.low.y + line.high.y ) * .5f;
 		float desired = std::clamp( ( home - y ) * 5.f, -29.f, 29.f );
 		float best = 1.e6f;
 		if ( vz <= 0.f ) {
 			for ( int k = 1; k <= 32; ++k ) {
 				const float t = k * dt;
 				const float end = z + ( vz - .5f * gravity * t ) * t;
-				if ( end < -65.8f - .035f / k )
+				if ( end < line.low.z - 1.5f )
 					break;
-				if ( end > -56.75f + .035f / k )
+				if ( end > line.high.z + .5f )
 					continue;
-				// The displacement repeats at 16 units with two intersecting
-				// seams per strip. The last seam ends below the others.
-				for ( float offset : { 0.f, 6.9f, 16.f, 22.9f } ) {
-					const float target = at_height( end ) + offset;
-					if ( target > -269.55f || ( offset == 0.f && end > -57.6f + .035f / k ) )
-						continue;
-					const float speed = ( target - y ) / t;
-					const float excess = std::max( 0.f, std::fabs( speed ) - std::max( 29.f, std::copysign( 1.f, speed ) * vy ) );
-					const float cost = std::fabs( speed - vy ) + 8.f * excess + .1f * std::fabs( target - home );
-					if ( cost < best ) {
-						best = cost;
-						desired = speed;
-					}
+				const float target = line.at_height( end );
+				const float speed = ( target - y ) / t;
+				const float excess = std::max( 0.f, std::fabs( speed ) - std::max( 29.f, std::copysign( 1.f, speed ) * vy ) );
+				const float cost = std::fabs( speed - vy ) + 8.f * excess + .1f * std::fabs( target - home );
+				if ( cost < best ) {
+					best = cost;
+					desired = speed;
 				}
 			}
 		}

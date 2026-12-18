@@ -4,7 +4,29 @@ import math
 import sys
 
 
-def replay(lab, path):
+def flat_speeds(lab, points, count):
+    # One tick before contact. These trials isolate the catch from the run-up.
+    jobs = []
+    for j, a in enumerate(points):
+        for i in range(count):
+            speed = i * 37 % 561 - 280
+            fall = 120 + i % 81
+            start = (a[3] + .2, a[4] - speed / 64, a[5] + (fall + 6.25) / 64)
+            commands = [Cmd(.2 * 64 / .1875, yaw=180), Cmd(buttons=IN_JUMP, yaw=180)]
+            jobs.append(Job(f"{j}_{i}", start, (0, speed, -fall), commands, 2))
+    if not jobs:
+        raise ValueError("No matching flat database contacts")
+    hits = [0] * len(points)
+    for key, (land, jump) in lab.run(jobs, quiet=True, timeout=240).items():
+        j = int(key.split('_')[0])
+        if land.on_ground and not jump.on_ground and jump.vz > 100 and math.dist(land.o, points[j][3:6]) < .1:
+            hits[j] += 1
+    for point, total in zip(points, hits):
+        print(point[3:6], total, "of", count)
+    return all(total == count for total in hits)
+
+
+def replay(lab, path, speeds=False):
     jobs = []
     points = []
     for line in path.read_text().splitlines():
@@ -38,8 +60,12 @@ def replay(lab, path):
     for i, point in enumerate(points):
         if i not in hits:
             print("miss", i, point[3:6])
+    if speeds:
+        flat = [a for a in points if a[6:9] == [1, 0, 0] and a[13] == 1 and not a[10] and a[1] == a[4]]
+        if not flat_speeds(lab, flat, 500) or len(hits) != len(points):
+            raise SystemExit(1)
 
 
 if __name__ == "__main__":
     with Lab(map_name="de_mirage", tickrate=64, bots=12, port=27039) as lab:
-        replay(lab, Path(sys.argv[1]))
+        replay(lab, Path(sys.argv[1]), "--speeds" in sys.argv)

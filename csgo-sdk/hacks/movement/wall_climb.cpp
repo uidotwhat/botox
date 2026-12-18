@@ -662,21 +662,19 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 	const float raw_length = std::hypot( raw_x, raw_y );
 	// Catch running passes too. Steering away releases the guide.
 	bool mid_lip = false;
-	if ( ipt == lip::dt && lip::in_region( origin.m_x, origin.m_y, origin.m_z ) && raw_x <= .25f * raw_length ) {
-		const char* map = g_interfaces.m_engine_client->get_level_name_short( );
-		if ( map && std::strcmp( map, "de_mirage" ) == 0 ) {
-			// The tilted lower part can turn the hull away by more than
-			// near_face permits just before the landing.
-			trace_t t{};
-			ray_t ray( origin, origin - c_vector( 2.f, 0.f, 0.f ), mins, maxs );
-			g_interfaces.m_engine_trace->trace_ray( ray, mask_playersolid, &filter, &t );
-			if ( t.did_hit( ) && !t.m_start_solid && t.m_plane.m_normal.m_x > .98f &&
-			     !( t.m_hit_entity && t.m_hit_entity->is_player( ) ) ) {
-				wall_tr = t;
-				wall_tr.m_plane.m_distance = n_tb::hull_plane_dist( t, mins, maxs );
-				mid_lip = true;
-				advanced_on = true;
-			}
+	lip::line_t seam{};
+	if ( db_on && raw_x <= .25f * raw_length && lip::fit( s_spots, position( origin ), seam ) ) {
+		// The tilted lower part can turn the hull away by more than
+		// near_face permits just before the landing.
+		trace_t t{};
+		ray_t ray( origin, origin - c_vector( 2.f, 0.f, 0.f ), mins, maxs );
+		g_interfaces.m_engine_trace->trace_ray( ray, mask_playersolid, &filter, &t );
+		if ( t.did_hit( ) && !t.m_start_solid && t.m_plane.m_normal.m_x > .98f &&
+		     !( t.m_hit_entity && t.m_hit_entity->is_player( ) ) ) {
+			wall_tr = t;
+			wall_tr.m_plane.m_distance = n_tb::hull_plane_dist( t, mins, maxs );
+			mid_lip = true;
+			advanced_on = true;
 		}
 	}
 	const auto advanced_wall = [ & ] {
@@ -864,7 +862,7 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 	                          ( wall_tr.surface.m_name && std::strstr( wall_tr.surface.m_name, "displacement" ) );
 	const db::point_t* intercept = nullptr;
 	float arrival = 0.f;
-	if ( mid_lip && db_on && !on_ground && start_vel.m_z <= 0.f && !start_ducking ) {
+	if ( advanced_on && db_on && ( mid_lip || wall_n.m_x > .9999f ) && !on_ground && start_vel.m_z <= 0.f && !start_ducking ) {
 		// The horizontal row requires an exact fall phase. Approach the
 		// recorded hull position only on a matching arc.
 		float best = FLT_MAX;
@@ -887,7 +885,7 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 			}
 		}
 	}
-	const float wall_yaw = intercept ? 180.f : mid_lip ? lip::yaw : rad2deg( std::atan2f( -wall_n.m_y, -wall_n.m_x ) );
+	const float wall_yaw = intercept ? 180.f : mid_lip ? seam.yaw( ) : rad2deg( std::atan2f( -wall_n.m_y, -wall_n.m_x ) );
 
 	static auto sv_airaccelerate = g_interfaces.m_convar->find_var( "sv_airaccelerate" );
 	static auto sv_jump_impulse  = g_interfaces.m_convar->find_var( "sv_jump_impulse" );
@@ -1636,18 +1634,19 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 				}
 			}
 		}
-		if ( !selected.valid && mid_lip && !as_steers && !recheck_only && fr_acc > .001f ) {
+		if ( !selected.valid && ( mid_lip || intercept ) && !as_steers && !recheck_only && fr_acc > .001f ) {
 			const float gravity = sv_gravity ? sv_gravity->get_float( ) : 800.f;
-			auto aim = on_ground ? advanced::move_t{} :
-			    lip::guide( origin.m_x, origin.m_y, origin.m_z, start_vel.m_x, start_vel.m_y, start_vel.m_z, fr_acc, gravity );
+			auto aim = on_ground || intercept ? advanced::move_t{} :
+			    lip::guide( seam, ipt, origin.m_x, origin.m_y, origin.m_z, start_vel.m_x, start_vel.m_y, start_vel.m_z, fr_acc, gravity );
 			if ( intercept ) {
-				const float dx = ( arrival == ipt ? intercept->land.x : intercept->start.x ) - origin.m_x;
+				// Leave room for the adjoining brush until the contact tick.
+				const float dx = intercept->land.x + ( arrival > ipt ? .2f : 0.f ) - origin.m_x;
 				aim = { std::clamp( ( start_vel.m_x - dx / ipt ) / fr_acc, -450.f, 450.f ), false };
 			}
 			advanced::state_t q{};
 			if ( probe( aim, q, false ) && q.walk && ( !on_ground || ( !q.ground && q.vz > 100.f ) ) ) {
 				selected = { aim, q, true, q.ground, 1 };
-				if ( !on_ground && !q.ground && q.z < -56.f && q.z > -66.f ) {
+				if ( mid_lip && !intercept && !on_ground && !q.ground && q.z < seam.high.z + 1.f && q.z > seam.low.z - 2.f ) {
 					for ( float adjust : { -4.f, 4.f, -9.f, 9.f, -16.f, 16.f } ) {
 						auto trial = aim;
 						trial.side = std::clamp( aim.side + adjust, -440.f, 440.f );
@@ -2156,6 +2155,16 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 		if ( verified && ( advanced_on || !scan::broad_support( position( landing ), normal ) ) &&
 		     ( advanced_on || !m_jump_hop || ( m_ground_z > -1.e8f && landing.m_z > m_ground_z + k_land_above ) ) ) {
 			s_pending = { cmd->m_command_number, { position( origin ), position( landing ), normal, chosen } };
+			if ( !chosen.keys ) {
+				float wx, wy;
+				world_wish( cmd->m_view_point.m_y, cmd->m_forward_move, cmd->m_side_move, wx, wy );
+				const float scale = 1.f / std::hypot( normal.x, normal.y );
+				s_pending.point.move.into = -( wx * normal.x + wy * normal.y ) * scale;
+				s_pending.point.move.side = ( wy * normal.x - wx * normal.y ) * scale;
+				s_pending.point.velocity = position( start_vel );
+				s_pending.point.interval = ipt;
+				s_pending.point.start_duck = start_ducking;
+			}
 			if ( !recheck_only )
 				s_pending.point.plane = wall_tr.m_plane.m_distance;
 			else if ( lip_hint )

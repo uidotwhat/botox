@@ -149,6 +149,7 @@ namespace n_wall_climb::scan
 		static constexpr size_t offset_count = 5;
 		pos_t first{ }, normal{ }, along{ }, up{ };
 		int corners = 0, columns = 0, rows = 0, cursor = 0, added = 0;
+		size_t replay_cursor = 0;
 		float width = 0.f, height = 0.f;
 		bool busy = false;
 		stats_t stats{};
@@ -215,6 +216,7 @@ namespace n_wall_climb::scan
 			if ( corners != 2 )
 				return false;
 			cursor = added = 0;
+			replay_cursor = 0;
 			stats = {};
 			busy           = true;
 			return true;
