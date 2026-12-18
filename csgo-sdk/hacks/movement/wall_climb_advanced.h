@@ -123,7 +123,8 @@ namespace n_wall_climb::advanced
 		// raw stances and quit. Preserve that input on a miss, but still
 		// check for a real landing when the wish points into the face.
 		const bool manual = manual_steer( in );
-		const bool inward_pass = manual && in.user_into > 1.f && std::fabs( in.user_along ) <= .5f * in.user_into &&
+		const bool tracking = in.user_along * s.along > 0.f && in.user_into >= 0.f && s.gap <= 2.f;
+		const bool inward_pass = manual && ( tracking || ( in.user_into > 1.f && std::fabs( in.user_along ) <= .5f * in.user_into ) ) &&
 		                         std::fabs( s.along ) >= 65.f && ( catching || ( in.jump && in.relaunch ) );
 		const bool align = in.align && !in.jump && !side_request( in ) && std::fabs( s.along ) <= ( in.approach ? 165.f : 18.f );
 		const float cap = in.approach ? std::max( 29.f, std::fabs( s.along ) ) : 16.f;
@@ -327,7 +328,7 @@ namespace n_wall_climb::advanced
 		// Only commit the small speed change on a measured landing.
 		if ( catching && in.slope > .001f && std::fabs( s.along ) >= 65.f && s.gap <= .08f ) {
 			const float dv = std::min( .4f, in.ulp / ( in.slope * in.dt ) );
-			const bool running = !in.displacement && std::fabs( s.along ) >= 200.f;
+			const bool running = !in.displacement && std::fabs( s.along ) >= 165.f;
 			const auto trim = [ & ]( float speed, bool duck ) {
 				const float side = -std::copysign( speed / in.accel, s.along );
 				test( { press( s, .5f * in.ulp, duck, in ), duck, false, side / ( duck ? .34f : 1.f ) }, nullptr, true );
@@ -341,7 +342,7 @@ namespace n_wall_climb::advanced
 				// A gap in an angled seam can end one running step ahead.
 				// Coast parallel to it, then use the measured next position.
 				// Never replace the player's input for an unverified setup.
-				if ( inward_pass && !s.duck && s.gap > 0.f && s.vz < -100.f && best.probes + 2 <= limit ) {
+				if ( !s.duck && s.gap > 0.f && s.vz < -100.f && best.probes + 2 <= limit ) {
 					const move_t coast_move{};
 					state_t middle{}, end{};
 					if ( !predict( coast_move, middle ) )

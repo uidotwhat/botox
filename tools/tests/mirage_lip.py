@@ -11,11 +11,12 @@ def run(lab, driver, count, rising=False):
         jobs[str(i)] = Job(str(i), pos, (0, (i%7-3)*2., -(i%31)*.4), [], 1)
     jobs['0'] = Job('0', (-911.37, -288.11, 11.99), (0, 0, 0), [], 1)
     if rising:
+        y = -293.83 if '--near' in sys.argv else -296.01
         for i in range(count):
-            pos = (-910.97, -296.01 + (i % 9 - 4) * .18, -103.91)
+            pos = (-910.97, y + (i % 9 - 4) * .18, -103.91)
             v = (0, (i % 41 - 20) * 2., 278 + i % 23)
             jobs[str(i)] = Job(str(i), pos, v, [], 1)
-        jobs['0'] = Job('0', (-910.97, -296.01, -103.91), (0, 0, 290), [], 1)
+        jobs['0'] = Job('0', (-910.97, y, -103.91), (0, 0, 290), [], 1)
     hits = 0
     data = {}
     for tick in range(48):

@@ -349,7 +349,8 @@ namespace
 			return false;
 		const auto dot = []( v3 a, v3 b ) { return a.x * b.x + a.y * b.y; };
 		const auto hull = w.hull( false );
-		if ( rail.cmd != cmd - 1 || dot( s.o, rail.down ) > rail.end ) {
+		const float offset = s.o.z + rail.slope * dot( s.o, rail.down ) - rail.height;
+		if ( rail.cmd != cmd - 1 || dot( s.o, rail.down ) > rail.end || ( s.ground && std::fabs( offset ) > 1.f ) ) {
 			hit_t hit;
 			const float depth = s.ground ? 10.f : 64.f;
 			if ( !w.trace( mk( s.o.x, s.o.y, s.o.z + 2.f ), mk( s.o.x, s.o.y, s.o.z - depth ), hull.mins, hull.maxs, hit ) ||
@@ -368,9 +369,9 @@ namespace
 					hit_t side;
 					return !w.trace( mk( x, y, hit.end.z + 3.f ), mk( x, y, hit.end.z - 8.f ), hull.mins, hull.maxs, side ) && !side.start_solid;
 				};
-				if ( !drop( 24.f ) )
+				if ( !drop( 32.f ) )
 					continue;
-				float lo = 0.f, hi = 24.f;
+				float lo = 0.f, hi = 32.f;
 				for ( int i = 0; i < 18; ++i ) {
 					const float mid = ( lo + hi ) * .5f;
 					( drop( mid ) ? hi : lo ) = mid;
@@ -386,7 +387,7 @@ namespace
 		}
 		const float gap = rail.boundary - dot( s.o, rail.out );
 		const float speed = dot( s.v, rail.down );
-		if ( speed < -1.f || gap < -8.f || gap > 25.f || ( s.ground && gap < -.1f ) ||
+		if ( speed < -1.f || gap < -8.f || gap > 32.f || ( s.ground && gap < -.1f ) ||
 		     ( in.keys && in.wx * rail.down.x + in.wy * rail.down.y < -100.f ) )
 			return false;
 		// Touch the slope before crossing its exposed side. Leaving too
