@@ -8,7 +8,7 @@
 #include "edge_catch.h"
 #include "edge_skip.h"
 #include "edge_surf_core.h"
-#include "edge_downhill.h"
+#include "edge_rail.h"
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
@@ -334,100 +334,6 @@ namespace
 	};
 
 	n_es::mem_t s_mem{ };
-	struct rail_t {
-		int cmd = -1;
-		n_es::v3 down{}, out{};
-		float boundary = 0.f, end = 0.f, slope = 0.f, height = 0.f;
-	};
-
-	bool descend_rail( es_world_t& w, const n_es::in_t& in, int cmd, n_es::out_t& r )
-	{
-		using namespace n_es;
-		static rail_t rail;
-		const auto s = w.start( );
-		if ( !s.walk || s.v.z > 0.f || s.duck || in.duck_key || in.jump_exit )
-			return false;
-		const auto dot = []( v3 a, v3 b ) { return a.x * b.x + a.y * b.y; };
-		const auto hull = w.hull( false );
-		const float offset = s.o.z + rail.slope * dot( s.o, rail.down ) - rail.height;
-		if ( rail.cmd != cmd - 1 || dot( s.o, rail.down ) > rail.end || ( s.ground && std::fabs( offset ) > 1.f ) ) {
-			hit_t hit;
-			const float depth = s.ground ? 10.f : 64.f;
-			if ( !w.trace( mk( s.o.x, s.o.y, s.o.z + 2.f ), mk( s.o.x, s.o.y, s.o.z - depth ), hull.mins, hull.maxs, hit ) ||
-			     hit.start_solid || hit.moves || hit.ladder || hit.n.z < .71f || hit.n.z > .97f )
-				return false;
-			const float length = speed_xy( hit.n );
-			if ( length < .1f )
-				return false;
-			const v3 down = mk( hit.n.x / length, hit.n.y / length, 0.f );
-			// A stair trim has a free side. A broad ramp must stay manual.
-			bool found = false;
-			for ( float sign : { 1.f, -1.f } ) {
-				const v3 out = mk( -sign * down.y, sign * down.x, 0.f );
-				const auto drop = [ & ]( float dist ) {
-					const float x = s.o.x + dist * out.x, y = s.o.y + dist * out.y;
-					hit_t side;
-					return !w.trace( mk( x, y, hit.end.z + 3.f ), mk( x, y, hit.end.z - 8.f ), hull.mins, hull.maxs, side ) && !side.start_solid;
-				};
-				if ( !drop( 32.f ) )
-					continue;
-				float lo = 0.f, hi = 32.f;
-				for ( int i = 0; i < 18; ++i ) {
-					const float mid = ( lo + hi ) * .5f;
-					( drop( mid ) ? hi : lo ) = mid;
-				}
-				const float slope = length / hit.n.z;
-				rail = { -1, down, out, dot( s.o, out ) + lo, dot( s.o, down ) + 192.f,
-				         slope, hit.end.z + slope * dot( s.o, down ) };
-				found = true;
-				break;
-			}
-			if ( !found )
-				return false;
-		}
-		const float gap = rail.boundary - dot( s.o, rail.out );
-		const float speed = dot( s.v, rail.down );
-		if ( speed < -1.f || gap < -8.f || gap > 32.f || ( s.ground && gap < -.1f ) ||
-		     ( in.keys && in.wx * rail.down.x + in.wy * rail.down.y < -100.f ) )
-			return false;
-		// Touch the slope before crossing its exposed side. Leaving too
-		// early misses the deflection, too late puts the hull on ground.
-		const float height = s.o.z + rail.slope * dot( s.o, rail.down ) - rail.height;
-		const float fall = -( s.v.z + w.pin + speed * rail.slope ) * w.dt;
-		if ( !s.ground && fall > .5f && height > 0.f && height <= 64.f ) {
-			edge_t edge{};
-			edge.n = rail.out;
-			const bool crossing = height <= fall + .05f;
-			for ( float outside : { .001f, .01f, .03f, .08f, .15f, .25f, .4f } ) {
-				if ( w.sims_left( ) < 2 )
-					break;
-				const float target = crossing ? -outside : .18f;
-				const auto trial = press( w, edge, -dot( s.v, rail.out ), ( target - gap ) / w.dt, false );
-				w.reset( );
-				const auto q = w.sim( trial );
-				if ( q.walk && !q.ground && ( !crossing || dot( q.v, rail.down ) > speed + 1.f ) ) {
-					r = { true, false, trial, 'D' };
-					rail.cmd = cmd;
-					return true;
-				}
-				if ( !crossing )
-					break;
-			}
-			w.reset( );
-		}
-		const auto wish = downhill::steer( speed, dot( s.v, rail.out ), gap, s.ground, w.dt );
-		const float x = wish.forward * rail.down.x + wish.out * rail.out.x;
-		const float y = wish.forward * rail.down.y + wish.out * rail.out.y;
-		const mv_t move{ atan2f( y, x ) * k_rad, hypotf( x, y ) };
-		if ( w.sims_left( ) <= 0 )
-			return false;
-		const auto q = w.sim( move );
-		if ( !q.walk || q.o.z > s.o.z + .1f || ( !s.ground && q.ground ) || dot( q.v, rail.down ) <= 0.f )
-			return false;
-		rail.cmd = cmd;
-		r = { true, false, move, 'D' };
-		return true;
-	}
 	float s_viz_time  = -1.f;
 	bool s_viz_pinned = false;
 	/* edge surf > texture bug, this cmd: the chain is live ( option, your own key, a ledge pin sent this fall ) / the tick we own is one a proven
@@ -588,7 +494,7 @@ bool edge_surf_online( c_user_cmd* cmd, bool& pinned, bool& held )
 	/* "texture bug after": your own key only ( eb paths + air align's ledge handoff end at their pin ) */
 	in.chain            = GET_VARIABLE( g_variables.m_edge_surf_texture_bug, bool ) && edge_surf_key_down( );
 	n_es::out_t r{};
-	if ( in.advanced && !in.takeover && ( ground || !s_mem.sent_pin ) && descend_rail( w, in, cmd->m_command_number, r ) ) {
+	if ( in.advanced && !in.takeover && ( ground || !s_mem.sent_pin ) && n_es::descend_rail( w, in, cmd->m_command_number, r ) ) {
 		n_es::new_fall( s_mem );
 		s_mem.tb_chain = false;
 	} else if ( ground ) {
