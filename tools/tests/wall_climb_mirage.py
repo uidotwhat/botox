@@ -617,6 +617,15 @@ def catwalk_routes(lab, driver, relief, count):
             raise RuntimeError(f"Missed running catch near {origin}")
 
 
+def catwalk_crossings(lab, driver, relief, count):
+    # Target the reported X at the crossing, in both directions.
+    for site, x in [(2, -115.94), (0, -499.07)]:
+        p, plane, _, _ = FACES[site]
+        cases = list(approaches(site, count=count, crossing_offset=(x-p[0])/-plane[1]))
+        print("Catwalk crossing", x, flush=True)
+        report(lab, cases, 40, driver, p, relief, oblique=True)
+
+
 def mid_approach(count, ticks=16):
     # Begin above the contact at the reported Y. Vary lateral offset,
     # approach velocity and gap, holding the vertical arrival phase fixed.
@@ -654,6 +663,7 @@ def main():
     mode.add_argument("--ticket-scan", action="store_true")
     mode.add_argument("--mid-approach", action="store_true")
     mode.add_argument("--catwalk", action="store_true")
+    mode.add_argument("--crossings", action="store_true")
     mode.add_argument("--ground-profile", action="store_true")
     mode.add_argument("--runup", type=int, choices=[0, 1, 2])
     parser.add_argument("--count", type=int, default=500, help="starts per runup, crossing, Ticket or Mid approach")
@@ -680,6 +690,9 @@ def main():
         lab.cvar(f"host_timescale {lab.timescale:g}")
         lab.cvar("sv_airaccelerate 12")
         lab.cvar("sv_gravity 800")
+        if args.crossings:
+            catwalk_crossings(lab, args.driver, relief, args.count)
+            return
         if args.catwalk:
             catwalk_routes(lab, args.driver, relief, args.count)
             return

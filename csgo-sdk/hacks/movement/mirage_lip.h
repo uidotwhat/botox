@@ -9,7 +9,7 @@ namespace n_wall_climb::lip
 	constexpr float dt = 1.f / 64.f;
 	inline bool in_region( float x, float y, float z )
 	{
-		return x >= -911.65f && x < -910.4f && y > -302.f && y < -282.f && z > -66.f && z < 22.f;
+		return x >= -911.75f && x < -910.35f && y > -302.f && y < -244.f && z > -66.f && z < 22.f;
 	}
 
 	inline float at_height( float z ) { return -287.99f + ( z + 58.582f ) / .74f; }
@@ -20,22 +20,30 @@ namespace n_wall_climb::lip
 		const float gap = x + 911.44f - .01f * ( y + 288.f );
 		const float close = std::clamp( ( gap - .045f ) / dt, -4.f, 15.f );
 		const float forward = ( z > -33.f || vz > 0.f ) ? std::clamp( close + vx - .01f * vy, -30.f, 30.f ) / accel : .5f / accel;
-		float desired = std::clamp( ( -288.f - y ) * 5.f, -25.f, 25.f );
+		const float home = y < -284.5f ? -288.f : y < -276.5f ? -281.1f : -272.f;
+		float desired = std::clamp( ( home - y ) * 5.f, -29.f, 29.f );
 		float best = 1.e6f;
 		if ( vz <= 0.f ) {
 			for ( int k = 1; k <= 32; ++k ) {
 				const float t = k * dt;
 				const float end = z + ( vz - .5f * gravity * t ) * t;
-				if ( end < -65.f - .035f / k )
+				if ( end < -65.8f - .035f / k )
 					break;
-				if ( end > -57.6f + .035f / k )
+				if ( end > -56.75f + .035f / k )
 					continue;
-				const float target = at_height( end );
-				const float speed = ( target - y ) / t;
-				const float cost = std::fabs( speed - vy ) + .35f * std::fabs( speed ) + std::fabs( target + 288.f );
-				if ( cost < best ) {
-					best = cost;
-					desired = speed;
+				// The displacement repeats at 16 units with two intersecting
+				// seams per strip. The last seam ends below the others.
+				for ( float offset : { 0.f, 6.9f, 16.f, 22.9f } ) {
+					const float target = at_height( end ) + offset;
+					if ( target > -269.55f || ( offset == 0.f && end > -57.6f + .035f / k ) )
+						continue;
+					const float speed = ( target - y ) / t;
+					const float excess = std::max( 0.f, std::fabs( speed ) - std::max( 29.f, std::copysign( 1.f, speed ) * vy ) );
+					const float cost = std::fabs( speed - vy ) + 8.f * excess + .1f * std::fabs( target - home );
+					if ( cost < best ) {
+						best = cost;
+						desired = speed;
+					}
 				}
 			}
 		}

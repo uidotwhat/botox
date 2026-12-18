@@ -660,10 +660,9 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 	float raw_x, raw_y;
 	world_wish( cmd->m_view_point.m_y, g_movement.m_user_forward_move_raw, g_movement.m_user_side_move_raw, raw_x, raw_y );
 	const float raw_length = std::hypot( raw_x, raw_y );
-	// Use the measured Mid approach only while the bind is held against
-	// this face. A running pass or steering away still belongs to the player.
+	// Catch running passes too. Steering away releases the guide.
 	bool mid_lip = false;
-	if ( ipt == lip::dt && lip::in_region( origin.m_x, origin.m_y, origin.m_z ) && xy < 100.f && raw_x <= .25f * raw_length ) {
+	if ( ipt == lip::dt && lip::in_region( origin.m_x, origin.m_y, origin.m_z ) && raw_x <= .25f * raw_length ) {
 		const char* map = g_interfaces.m_engine_client->get_level_name_short( );
 		if ( map && std::strcmp( map, "de_mirage" ) == 0 ) {
 			// The tilted lower part can turn the hull away by more than
@@ -863,7 +862,32 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 	const c_vector wall_n   = wall_tr.m_plane.m_normal;
 	const bool disp_wall    = wall_tr.m_disp_flags != 0 ||
 	                          ( wall_tr.surface.m_name && std::strstr( wall_tr.surface.m_name, "displacement" ) );
-	const float wall_yaw    = mid_lip ? lip::yaw : rad2deg( std::atan2f( -wall_n.m_y, -wall_n.m_x ) );
+	const db::point_t* intercept = nullptr;
+	float arrival = 0.f;
+	if ( mid_lip && db_on && !on_ground && start_vel.m_z <= 0.f && !start_ducking ) {
+		// The horizontal row requires an exact fall phase. Approach the
+		// recorded hull position only on a matching arc.
+		float best = FLT_MAX;
+		for ( const auto& p : s_spots.entries( ) ) {
+			if ( !p.usable( ) || p.normal.x < .9999f || std::fabs( p.normal.z ) > .001f ||
+			     p.move.duck || p.move.keys || std::fabs( p.land.x - origin.m_x ) > 1.5f )
+				continue;
+			const float dz = origin.m_z - p.land.z;
+			if ( dz < 0.f || dz > 90.f || pin >= 0.f )
+				continue;
+			const float g = -2.f * pin / ipt;
+			const float t = std::round( ( start_vel.m_z + std::sqrt( start_vel.m_z * start_vel.m_z + 2.f * g * dz ) ) / ( g * ipt ) ) * ipt;
+			if ( t < ipt || std::fabs( dz + t * ( start_vel.m_z - .5f * g * t ) ) > .0002f )
+				continue;
+			const float cost = std::fabs( origin.m_y + start_vel.m_y * t - p.land.y );
+			if ( cost < best && cost < 2.f ) {
+				best = cost;
+				intercept = &p;
+				arrival = t;
+			}
+		}
+	}
+	const float wall_yaw = intercept ? 180.f : mid_lip ? lip::yaw : rad2deg( std::atan2f( -wall_n.m_y, -wall_n.m_x ) );
 
 	static auto sv_airaccelerate = g_interfaces.m_convar->find_var( "sv_airaccelerate" );
 	static auto sv_jump_impulse  = g_interfaces.m_convar->find_var( "sv_jump_impulse" );
@@ -1571,13 +1595,47 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 			return true;
 		};
 		advanced::result_t selected{};
-		if ( mid_lip && !as_steers && !recheck_only && fr_acc > .001f ) {
+		// Intercept the saved landing nearest the projected hull. Replay
+		// its wish first, then correct for the current normal velocity.
+		if ( db_on && !on_ground && !recheck_only && start_vel.m_z < 0.f && fr_acc > .001f ) {
+			const auto end = position( origin + start_vel * ipt + c_vector( 0, 0, pin * ipt ) );
+			const auto* target = s_spots.nearest( end, nullptr, 3.f );
+			if ( target && target->normal.dot( normal ) > .998f && std::fabs( target->land.z - end.z ) < 2.f ) {
+				const auto d = target->land - end;
+				const float f = std::clamp( -( nx * d.x + ny * d.y ) / ( ipt * fr_acc ), -450.f, 450.f );
+				const float side = std::clamp( ( nx * d.y - ny * d.x ) / ( ipt * fr_acc ), -60.f, 60.f );
+				for ( const auto& m : { target->move, advanced::move_t{ f, target->move.duck },
+				                        advanced::move_t{ f, target->move.duck, false, side } } ) {
+					advanced::state_t q{};
+					if ( probe( m, q, false ) && advanced::can_land( input, q ) ) {
+						selected = { m, q, true, true, sims };
+						break;
+					}
+				}
+			}
+		}
+		if ( !selected.valid && mid_lip && !as_steers && !recheck_only && fr_acc > .001f ) {
 			const float gravity = sv_gravity ? sv_gravity->get_float( ) : 800.f;
-			const auto aim = on_ground ? advanced::move_t{} :
+			auto aim = on_ground ? advanced::move_t{} :
 			    lip::guide( origin.m_x, origin.m_y, origin.m_z, start_vel.m_x, start_vel.m_y, start_vel.m_z, fr_acc, gravity );
+			if ( intercept ) {
+				const float dx = ( arrival == ipt ? intercept->land.x : intercept->start.x ) - origin.m_x;
+				aim = { std::clamp( ( start_vel.m_x - dx / ipt ) / fr_acc, -450.f, 450.f ), false };
+			}
 			advanced::state_t q{};
 			if ( probe( aim, q, false ) && q.walk && ( !on_ground || ( !q.ground && q.vz > 100.f ) ) ) {
 				selected = { aim, q, true, q.ground, 1 };
+				if ( !on_ground && !q.ground && q.z < -56.f && q.z > -66.f ) {
+					for ( float adjust : { -4.f, 4.f, -9.f, 9.f, -16.f, 16.f } ) {
+						auto trial = aim;
+						trial.side = std::clamp( aim.side + adjust, -440.f, 440.f );
+						advanced::state_t hit{};
+						if ( probe( trial, hit, false ) && advanced::can_land( input, hit ) ) {
+							selected = { trial, hit, true, true, sims };
+							break;
+						}
+					}
+				}
 				botox_dbg_log( "WC MID cmd=%d jump=%d land=%d y=%.5f z=%.5f into=%.4f side=%.4f",
 				               cmd->m_command_number, on_ground, q.ground, q.y, q.z, aim.into, aim.side );
 			}

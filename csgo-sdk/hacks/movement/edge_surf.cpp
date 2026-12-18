@@ -8,6 +8,7 @@
 #include "edge_catch.h"
 #include "edge_skip.h"
 #include "edge_surf_core.h"
+#include "edge_downhill.h"
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
@@ -333,6 +334,71 @@ namespace
 	};
 
 	n_es::mem_t s_mem{ };
+	struct rail_t {
+		int cmd = -1;
+		n_es::v3 down{}, out{};
+		float boundary = 0.f, end = 0.f;
+	};
+
+	bool descend_rail( es_world_t& w, const n_es::in_t& in, int cmd, n_es::out_t& r )
+	{
+		using namespace n_es;
+		static rail_t rail;
+		const auto s = w.start( );
+		if ( !s.walk || s.v.z > 0.f || s.duck || in.duck_key || in.jump_exit )
+			return false;
+		const auto dot = []( v3 a, v3 b ) { return a.x * b.x + a.y * b.y; };
+		const auto hull = w.hull( false );
+		if ( rail.cmd != cmd - 1 || dot( s.o, rail.down ) > rail.end ) {
+			hit_t hit;
+			if ( !w.trace( mk( s.o.x, s.o.y, s.o.z + 2.f ), mk( s.o.x, s.o.y, s.o.z - 10.f ), hull.mins, hull.maxs, hit ) ||
+			     hit.start_solid || hit.moves || hit.ladder || hit.n.z < .71f || hit.n.z > .91f )
+				return false;
+			const float length = speed_xy( hit.n );
+			if ( length < .1f )
+				return false;
+			const v3 down = mk( hit.n.x / length, hit.n.y / length, 0.f );
+			// A stair trim has a free side. A broad ramp must stay manual.
+			bool found = false;
+			for ( float sign : { 1.f, -1.f } ) {
+				const v3 out = mk( -sign * down.y, sign * down.x, 0.f );
+				const auto drop = [ & ]( float dist ) {
+					const float x = s.o.x + dist * out.x, y = s.o.y + dist * out.y;
+					hit_t side;
+					return !w.trace( mk( x, y, hit.end.z + 3.f ), mk( x, y, hit.end.z - 8.f ), hull.mins, hull.maxs, side ) && !side.start_solid;
+				};
+				if ( !drop( 24.f ) )
+					continue;
+				float lo = 0.f, hi = 24.f;
+				for ( int i = 0; i < 10; ++i ) {
+					const float mid = ( lo + hi ) * .5f;
+					( drop( mid ) ? hi : lo ) = mid;
+				}
+				rail = { -1, down, out, dot( s.o, out ) + hi, dot( s.o, down ) + 144.f };
+				found = true;
+				break;
+			}
+			if ( !found )
+				return false;
+		}
+		const float gap = rail.boundary - dot( s.o, rail.out );
+		const float speed = dot( s.v, rail.down );
+		if ( speed < -1.f || gap < -8.f || gap > 25.f || ( s.ground && gap < -.1f ) ||
+		     ( in.keys && in.wx * rail.down.x + in.wy * rail.down.y < -100.f ) )
+			return false;
+		const auto wish = downhill::steer( speed, dot( s.v, rail.out ), gap, s.ground, w.dt );
+		const float x = wish.forward * rail.down.x + wish.out * rail.out.x;
+		const float y = wish.forward * rail.down.y + wish.out * rail.out.y;
+		const mv_t move{ atan2f( y, x ) * k_rad, hypotf( x, y ) };
+		if ( w.sims_left( ) <= 0 )
+			return false;
+		const auto q = w.sim( move );
+		if ( !q.walk || q.o.z > s.o.z + .1f || ( !s.ground && q.ground ) || dot( q.v, rail.down ) <= 0.f )
+			return false;
+		rail.cmd = cmd;
+		r = { true, false, move, 'D' };
+		return true;
+	}
 	float s_viz_time  = -1.f;
 	bool s_viz_pinned = false;
 	/* edge surf > texture bug, this cmd: the chain is live ( option, your own key, a ledge pin sent this fall ) / the tick we own is one a proven
@@ -392,7 +458,8 @@ bool edge_surf_online( c_user_cmd* cmd, bool& pinned, bool& held )
 		return false;
 	};
 	const auto& start = g_prediction.backup_data;
-	if ( !armed || ( start.m_flags & fl_onground ) ) {
+	const bool ground = ( start.m_flags & fl_onground ) != 0;
+	if ( !armed || ( ground && !( edge_surf_key_down( ) && GET_VARIABLE( g_variables.m_edge_surf_advanced, bool ) ) ) ) {
 		n_es::new_fall( s_mem );
 		return off( !armed ? "key" : "ground" );
 	}
@@ -491,7 +558,16 @@ bool edge_surf_online( c_user_cmd* cmd, bool& pinned, bool& held )
 	}
 	/* "texture bug after": your own key only ( eb paths + air align's ledge handoff end at their pin ) */
 	in.chain            = GET_VARIABLE( g_variables.m_edge_surf_texture_bug, bool ) && edge_surf_key_down( );
-	const n_es::out_t r = n_es::tick( w, s_mem, cmd->m_command_number, in );
+	n_es::out_t r{};
+	if ( in.advanced && !in.takeover && ( ground || !s_mem.sent_pin ) && descend_rail( w, in, cmd->m_command_number, r ) ) {
+		n_es::new_fall( s_mem );
+		s_mem.tb_chain = false;
+	} else if ( ground ) {
+		w.reset( );
+		n_es::new_fall( s_mem );
+		return off( "ground" );
+	} else
+		r = n_es::tick( w, s_mem, cmd->m_command_number, in );
 	if ( r.own && r.act == 'J' ) {
 		s_jump_cmd = cmd->m_command_number + 1;
 		s_jump_duck = r.mv.duck;
