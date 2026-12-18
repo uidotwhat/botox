@@ -11,7 +11,7 @@ namespace n_es::downhill
 	{
 		if ( ground ) {
 			// Leave the walkable bevel before ground friction caps our speed.
-			const float angle = std::clamp( .32f + .065f * gap - lateral * .004f, .14f, 1.15f );
+			const float angle = std::clamp( .32f + .065f * gap - lateral * .004f, .14f, .42f );
 			return { 450.f * std::cos( angle ), 450.f * std::sin( angle ) };
 		}
 		// Alternate air strafes around the outer edge. Accelerating across

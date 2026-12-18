@@ -337,7 +337,7 @@ namespace
 	struct rail_t {
 		int cmd = -1;
 		n_es::v3 down{}, out{};
-		float boundary = 0.f, end = 0.f;
+		float boundary = 0.f, end = 0.f, slope = 0.f, height = 0.f;
 	};
 
 	bool descend_rail( es_world_t& w, const n_es::in_t& in, int cmd, n_es::out_t& r )
@@ -351,8 +351,9 @@ namespace
 		const auto hull = w.hull( false );
 		if ( rail.cmd != cmd - 1 || dot( s.o, rail.down ) > rail.end ) {
 			hit_t hit;
-			if ( !w.trace( mk( s.o.x, s.o.y, s.o.z + 2.f ), mk( s.o.x, s.o.y, s.o.z - 10.f ), hull.mins, hull.maxs, hit ) ||
-			     hit.start_solid || hit.moves || hit.ladder || hit.n.z < .71f || hit.n.z > .91f )
+			const float depth = s.ground ? 10.f : 64.f;
+			if ( !w.trace( mk( s.o.x, s.o.y, s.o.z + 2.f ), mk( s.o.x, s.o.y, s.o.z - depth ), hull.mins, hull.maxs, hit ) ||
+			     hit.start_solid || hit.moves || hit.ladder || hit.n.z < .71f || hit.n.z > .97f )
 				return false;
 			const float length = speed_xy( hit.n );
 			if ( length < .1f )
@@ -370,11 +371,13 @@ namespace
 				if ( !drop( 24.f ) )
 					continue;
 				float lo = 0.f, hi = 24.f;
-				for ( int i = 0; i < 10; ++i ) {
+				for ( int i = 0; i < 18; ++i ) {
 					const float mid = ( lo + hi ) * .5f;
 					( drop( mid ) ? hi : lo ) = mid;
 				}
-				rail = { -1, down, out, dot( s.o, out ) + hi, dot( s.o, down ) + 144.f };
+				const float slope = length / hit.n.z;
+				rail = { -1, down, out, dot( s.o, out ) + lo, dot( s.o, down ) + 192.f,
+				         slope, hit.end.z + slope * dot( s.o, down ) };
 				found = true;
 				break;
 			}
@@ -386,6 +389,31 @@ namespace
 		if ( speed < -1.f || gap < -8.f || gap > 25.f || ( s.ground && gap < -.1f ) ||
 		     ( in.keys && in.wx * rail.down.x + in.wy * rail.down.y < -100.f ) )
 			return false;
+		// Touch the slope before crossing its exposed side. Leaving too
+		// early misses the deflection, too late puts the hull on ground.
+		const float height = s.o.z + rail.slope * dot( s.o, rail.down ) - rail.height;
+		const float fall = -( s.v.z + w.pin + speed * rail.slope ) * w.dt;
+		if ( !s.ground && fall > .5f && height > 0.f && height <= 64.f ) {
+			edge_t edge{};
+			edge.n = rail.out;
+			const bool crossing = height <= fall + .05f;
+			for ( float outside : { .001f, .01f, .03f, .08f, .15f, .25f, .4f } ) {
+				if ( w.sims_left( ) < 2 )
+					break;
+				const float target = crossing ? -outside : .18f;
+				const auto trial = press( w, edge, -dot( s.v, rail.out ), ( target - gap ) / w.dt, false );
+				w.reset( );
+				const auto q = w.sim( trial );
+				if ( q.walk && !q.ground && ( !crossing || dot( q.v, rail.down ) > speed + 1.f ) ) {
+					r = { true, false, trial, 'D' };
+					rail.cmd = cmd;
+					return true;
+				}
+				if ( !crossing )
+					break;
+			}
+			w.reset( );
+		}
 		const auto wish = downhill::steer( speed, dot( s.v, rail.out ), gap, s.ground, w.dt );
 		const float x = wish.forward * rail.down.x + wish.out * rail.out.x;
 		const float y = wish.forward * rail.down.y + wish.out * rail.out.y;

@@ -1598,12 +1598,34 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 		// Intercept the saved landing nearest the projected hull. Replay
 		// its wish first, then correct for the current normal velocity.
 		if ( db_on && !on_ground && !recheck_only && start_vel.m_z < 0.f && fr_acc > .001f ) {
-			const auto end = position( origin + start_vel * ipt + c_vector( 0, 0, pin * ipt ) );
-			const auto* target = s_spots.nearest( end, nullptr, 3.f );
-			if ( target && target->normal.dot( normal ) > .998f && std::fabs( target->land.z - end.z ) < 2.f ) {
+			// A crouch changes the airborne hull origin by nine units.
+			// Pick a compatible record separately for each possible stance.
+			const auto coast = position( origin + start_vel * ipt + c_vector( 0, 0, pin * ipt ) );
+			const db::point_t* candidates[2]{};
+			float costs[2]{ 9.f, 9.f };
+			for ( const auto& point : s_spots.entries( ) ) {
+				if ( !point.usable( ) || point.normal.dot( normal ) <= .998f )
+					continue;
+				const int flip = point.move.duck != start_ducking;
+				auto end = coast;
+				if ( flip )
+					end.z += start_ducking ? -9.f : 9.f;
+				const float distance = point.land.dist_sq( end );
+				if ( distance < costs[flip] && std::fabs( point.land.z - end.z ) < 2.f ) {
+					costs[flip] = distance;
+					candidates[flip] = &point;
+				}
+			}
+			for ( const auto* target : candidates ) {
+				if ( !target || selected.valid )
+					continue;
+				auto end = coast;
+				if ( target->move.duck != start_ducking )
+					end.z += start_ducking ? -9.f : 9.f;
 				const auto d = target->land - end;
-				const float f = std::clamp( -( nx * d.x + ny * d.y ) / ( ipt * fr_acc ), -450.f, 450.f );
-				const float side = std::clamp( ( nx * d.y - ny * d.x ) / ( ipt * fr_acc ), -60.f, 60.f );
+				const float scale = ipt * fr_acc * ( target->move.duck ? .34f : 1.f );
+				const float f = std::clamp( -( nx * d.x + ny * d.y ) / scale, -450.f, 450.f );
+				const float side = std::clamp( ( nx * d.y - ny * d.x ) / scale, -60.f, 60.f );
 				for ( const auto& m : { target->move, advanced::move_t{ f, target->move.duck },
 				                        advanced::move_t{ f, target->move.duck, false, side } } ) {
 					advanced::state_t q{};

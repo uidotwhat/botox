@@ -617,6 +617,21 @@ def catwalk_routes(lab, driver, relief, count):
             raise RuntimeError(f"Missed running catch near {origin}")
 
 
+def catwalk_exact(lab, driver, relief, count):
+    p, plane, _, _ = FACES[2]
+    tangent = (-plane[1], plane[0])
+    cases = list(approaches(2, count=count, crossing_offset=(-115.94-p[0])/tangent[0]))
+    for i, case in enumerate(cases):
+        speed = (200 + i % 81) * (-1 if i % 2 else 1)
+        delta = (-115.94-case.job.origin[0])/tangent[0] - 2*speed/64
+        case.job.origin = shift(case.job.origin, tangent, delta)
+        case.job.velocity = (*(v*speed for v in tangent), case.job.velocity[2])
+        case.speed = speed
+    result = report(lab, cases, 40, driver, p, relief, oblique=True)
+    if result["running"] != count:
+        raise RuntimeError(f"Exact crossing missed {count-result['running']} of {count}")
+
+
 def catwalk_crossings(lab, driver, relief, count):
     # Target the reported X at the crossing, in both directions.
     for site, x in [(2, -115.94), (0, -499.07)]:
@@ -657,6 +672,7 @@ def main():
     mode.add_argument("--ticket", action="store_true")
     mode.add_argument("--ticket-2058", action="store_true")
     mode.add_argument("--crossings", action="store_true")
+    mode.add_argument("--exact-crossing", action="store_true")
     mode.add_argument("--angled", action="store_true")
     mode.add_argument("--head-jump", action="store_true")
     mode.add_argument("--repeat-grid", action="store_true")
@@ -690,6 +706,9 @@ def main():
         lab.cvar(f"host_timescale {lab.timescale:g}")
         lab.cvar("sv_airaccelerate 12")
         lab.cvar("sv_gravity 800")
+        if args.exact_crossing:
+            catwalk_exact(lab, args.driver, relief, args.count)
+            return
         if args.crossings:
             catwalk_crossings(lab, args.driver, relief, args.count)
             return

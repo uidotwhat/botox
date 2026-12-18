@@ -141,6 +141,7 @@ namespace n_wall_climb::advanced
 		}
 		const int limit = catching ? 64 : ( in.jump ? 24 : 10 );
 		result_t best;
+		result_t capped_launch;
 		move_t tried[ 64 ];
 		int unique = 0;
 		float best_cost = 0.f;
@@ -180,12 +181,18 @@ namespace n_wall_climb::advanced
 			} else {
 				const bool launch_stance = in.jump && in.relaunch && m.duck == s.duck;
 				if ( catch_only || ( inward_pass && !in.jump && !m.keys ) || best.landed || best.setup || ( m.duck != in.duck && !launch_stance ) ||
-				     q.gap < -in.ulp || ( in.jump && q.vz < in.min_launch ) )
+				     q.gap < -( launch_stance ? std::max( in.ulp, .0005f ) : in.ulp ) || ( in.jump && q.vz < in.min_launch ) )
 					return;
 				const float loss = std::max( 0.f, std::fabs( s.along ) - std::fabs( q.along ) );
-				if ( !align && std::fabs( s.along ) > 2.f && ( q.along * s.along <= 0.f ||
-				     ( in.jump && std::fabs( s.along ) >= 200.f && std::fabs( q.along ) < .99f * std::fabs( s.along ) ) ) )
+				if ( !align && std::fabs( s.along ) > 2.f && q.along * s.along <= 0.f )
 					return;
+				if ( !align && in.jump && std::fabs( s.along ) >= 200.f && std::fabs( q.along ) < .99f * std::fabs( s.along ) ) {
+					// The engine can cap an otherwise valid jump. Keep the
+					// fastest launch in reserve until every release has run.
+					if ( launch_stance && std::fabs( q.along ) > std::fabs( capped_launch.end.along ) )
+						capped_launch = { m, q, true };
+					return;
+				}
 				float cost = std::fabs( q.gap - margin ) + loss * in.dt + 0.25f * std::fabs( q.closing ) * in.dt;
 				if ( align )
 					cost = std::fabs( q.gap - in.target_gap ) + std::fabs( q.along - desired ) * in.dt;
@@ -228,6 +235,10 @@ namespace n_wall_climb::advanced
 				}
 			if ( best.valid )
 				return best;
+			if ( capped_launch.valid ) {
+				capped_launch.probes = best.probes;
+				return capped_launch;
+			}
 		}
 		if ( in.planned && !in.jump )
 			test( in.next, nullptr, true );
