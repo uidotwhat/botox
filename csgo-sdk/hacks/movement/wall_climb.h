@@ -16,6 +16,7 @@ namespace n_wall_climb
 		[[nodiscard]] bool active( const c_user_cmd* cmd ) const;
 
 		void check_stomp( const c_user_cmd* cmd );
+		void suppress_jump( c_user_cmd* cmd ) const;
 
 		/* debug log: first stage after wc that rewrote what wc sent on a wall tick */
 		void trace_stomp( const c_user_cmd* cmd, const char* stage );
@@ -34,6 +35,9 @@ namespace n_wall_climb
 
 		bool m_slope_down  = false;
 		int m_catch_cmd    = -1;
+		int m_no_jump_cmd  = -1;
+		int m_stand_cmd    = -1;
+		c_vector m_stand_normal{};
 		int m_active_cmd   = -1;
 		float m_sent_fwd   = 0.f;
 		float m_sent_side  = 0.f;

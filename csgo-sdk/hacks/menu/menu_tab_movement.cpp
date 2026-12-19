@@ -900,6 +900,11 @@ void n_menu::impl_t::tab_movement( )
 						ImGui::Label( "wall climb keybind" );
 						ImGui::Keybind( "wall climb key", &GET_VARIABLE( g_variables.m_wall_climb_key, key_bind_t ) );
 						ImGui::Checkbox( "advanced##wcadvanced", &GET_VARIABLE( g_variables.m_wall_climb_advanced, bool ) );
+						if ( GET_VARIABLE( g_variables.m_wall_climb_advanced, bool ) ) {
+							ImGui::Checkbox( "idk##wcstand", &GET_VARIABLE( g_variables.m_wall_climb_idk, bool ) );
+							if ( ImGui::IsItemHovered( ) )
+								ImGui::SetTooltip( "Hold jump to climb. Release jump to stay on a foothold." );
+						}
 						ImGui::Checkbox( "free mode##wcfree", &GET_VARIABLE( g_variables.m_wall_climb_free_mode, bool ) );
 						ImGui::Checkbox( "Debug##wcdebug", &GET_VARIABLE( g_variables.m_wall_climb_debug, bool ) );
 						ImGui::Checkbox( "database##wcdb", &GET_VARIABLE( g_variables.m_wall_climb_database, bool ) );

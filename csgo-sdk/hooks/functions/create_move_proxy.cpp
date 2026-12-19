@@ -607,6 +607,7 @@ void __stdcall create_move( int sequence_number, float input_sample_frametime, b
 		edge_surf_final_stamp( cmd );
 		air_align_final_stamp( cmd );
 		les_surf_final_stamp( cmd );
+		g_wall_climb.suppress_jump( cmd );
 	}
 
 	/* fireman view silent_view could not hide ( ladder moves read the view ): FSN animates the 3p model with your view instead */

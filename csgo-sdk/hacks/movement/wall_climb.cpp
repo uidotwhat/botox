@@ -402,6 +402,12 @@ void n_wall_climb::scan::update( const c_user_cmd* cmd )
 		s_region.busy = false;
 }
 
+void n_wall_climb::impl_t::suppress_jump( c_user_cmd* cmd ) const
+{
+	if ( cmd && m_no_jump_cmd == cmd->m_command_number )
+		cmd->m_buttons &= ~in_jump;
+}
+
 bool n_wall_climb::impl_t::caught( const c_user_cmd* cmd ) const
 {
 	return cmd && m_catch_cmd == cmd->m_command_number;
@@ -479,10 +485,12 @@ void n_wall_climb::impl_t::show_wall_slope( )
 
 void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 {
+	m_no_jump_cmd = -1;
 	const bool free_mode = GET_VARIABLE( g_variables.m_wall_climb_free_mode, bool );
 	const bool steering = free_mode && ( g_movement.m_user_forward_move_raw != 0.f || g_movement.m_user_side_move_raw != 0.f );
 	// Key-up must not re-enable the manual mode's walk-to-spot or seam steering.
-	bool advanced_on = GET_VARIABLE( g_variables.m_wall_climb_advanced, bool ) || free_mode;
+	const bool advanced_enabled = GET_VARIABLE( g_variables.m_wall_climb_advanced, bool );
+	bool advanced_on = advanced_enabled || free_mode;
 	if ( advanced_on ) {
 		m_steer.valid = m_steer.steer = false;
 		m_holding = false;
@@ -566,6 +574,13 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 		m_setup_cmd = -1;
 		return;
 	}
+	const bool stand = advanced_enabled && GET_VARIABLE( g_variables.m_wall_climb_idk, bool ) &&
+	                   !( g_movement.m_user_buttons_raw & in_jump );
+	if ( stand ) {
+		m_no_jump_cmd = cmd->m_command_number;
+		suppress_jump( cmd );
+		s_launch = {};
+	}
 	// Earlier auto-align/strafe passes may already have changed the wish.
 	// Keep the raw axes even when leaving the wall or when no probe succeeds.
 	const bool other_trick = g_air_stuck_holding || HITGODA || HITGODA2 || HITGODA3 || g_texturebug.m_hit ||
@@ -586,6 +601,8 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 	const c_vector origin    = local->get_abs_origin( );
 	const c_vector start_vel = local->get_velocity( );
 	const bool on_ground     = ( local->get_flags( ) & fl_onground ) != 0;
+	const bool staying = on_ground && advanced_enabled && GET_VARIABLE( g_variables.m_wall_climb_idk, bool ) &&
+	                     m_stand_cmd == cmd->m_command_number - 1;
 	const bool start_ducking = ( local->get_flags( ) & fl_ducking ) != 0; /* WC T fd=: the hull you really have ( 12-01 log: d= is the key ) */
 	const float friction     = std::max( local->get_surface_friction( ), 0.01f );
 	const float stamina      = local->get_stamina( );
@@ -755,10 +772,10 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 				recheck_only = true;
 			}
 		}
-		over_lip = best == FLT_MAX && repeat;
+		over_lip = best == FLT_MAX && ( repeat || staying );
 		if ( over_lip ) {
 			const auto& n = previous_point.normal;
-			wall_tr.m_plane.m_normal = { n.x, n.y, n.z };
+			wall_tr.m_plane.m_normal = repeat ? c_vector( n.x, n.y, n.z ) : m_stand_normal;
 		}
 		return best < FLT_MAX || recheck_only || over_lip;
 	};
@@ -895,7 +912,7 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 	c_user_cmd keys = *cmd;
 	if ( advanced_on ) {
 		// Give each grounded contact a fresh jump edge, even with Space held.
-		if ( on_ground )
+		if ( on_ground && !stand )
 			keys.m_buttons |= in_jump;
 		else
 			keys.m_buttons &= ~in_jump;
@@ -1546,7 +1563,7 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 		input.steer = std::fabsf( raw_y * nx - raw_x * ny ) > 1.f;
 		input.free_move = steering;
 		input.half_gravity = std::fabs( pin );
-		input.relaunch = repeat;
+		input.relaunch = repeat || staying;
 		input.slope = std::min( std::fabs( nx ), std::fabs( ny ) );
 		input.user_into = -( raw_x * nx + raw_y * ny );
 		input.user_along = raw_y * nx - raw_x * ny;
@@ -1573,6 +1590,7 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 		}
 		const int tick_base = local->get_tick_base( );
 		commit_end = 10;
+		constexpr float holds[] = { 0.f, .1f, 1.f, 6.f, 24.f, 80.f };
 		const auto probe = [ & ]( const advanced::move_t& m, advanced::state_t& q, bool next ) {
 			sim_out_t o{ };
 			if ( next )
@@ -1585,6 +1603,24 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 			q = state( o.m_origin, o.m_vel, ( o.m_flags & fl_ducking ) != 0, ( o.m_flags & fl_onground ) != 0 );
 			if ( q.ground && !on_ground && scan::broad_support( position( o.m_origin ), normal ) )
 				q.walk = false;
+			// A one-tick touch can launch a jump but cannot support a stop.
+			if ( stand && q.ground && q.walk ) {
+				q.walk = false;
+				for ( float pressure : holds ) {
+					if ( pressure && ( next || on_ground || !sim( command( m ), o ) ) )
+						break;
+					sim_out_t rest{};
+					local->get_tick_base( ) = tick_base + ( next ? 2 : 1 );
+					const float into = on_ground ? std::max( 0.f, m.into ) : pressure;
+					const bool stable = chain( with( wall_yaw, into, q.duck ), rest ) && ( rest.m_flags & fl_onground ) &&
+					                    local->get_move_type( ) == move_type_walk && rest.m_origin.m_z >= q.z - .5f;
+					local->get_tick_base( ) = tick_base;
+					if ( stable ) {
+						q.walk = true;
+						break;
+					}
+				}
+			}
 			if ( over_lip || recheck_only )
 				q.gap = 0.f; // The face is below us. Only evaluate the player's jump.
 			if ( GET_VARIABLE( g_variables.m_wall_climb_debug, bool ) && ( sims <= 4 || q.ground || next ) )
@@ -1593,6 +1629,61 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 			return true;
 		};
 		advanced::result_t selected{};
+		if ( stand && on_ground ) {
+			// Walk normally on the approach. Only take over on a lip or
+			// when a recorded contact is within one step of this level.
+			const bool perched = repeat || staying || !scan::broad_support( position( origin ), normal );
+			const db::point_t* target = nullptr;
+			float nearest = 12.f * 12.f;
+			if ( db_on && !perched ) {
+				for ( const auto& p : s_spots.entries( ) ) {
+					if ( !p.usable( ) || normal.dot( p.normal ) < .999f || std::fabs( p.land.z - origin.m_z ) > 2.f )
+						continue;
+					const float distance = p.land.dist_sq( position( origin ) );
+					if ( distance < nearest ) {
+						nearest = distance;
+						target = &p;
+					}
+				}
+			}
+			if ( !perched && !target )
+				return;
+			const auto goal = target ? target->land : position( origin );
+			const auto delta = goal - position( origin );
+			const float along = nx * delta.y - ny * delta.x;
+			const float into = -( nx * delta.x + ny * delta.y );
+			const bool duck = user_duck || start_ducking;
+			float best = FLT_MAX;
+			const auto consider = [&]( advanced::move_t move ) {
+				advanced::state_t q{};
+				if ( !probe( move, q, false ) || !q.walk || !q.ground || q.z < origin.m_z - .5f )
+					return;
+				const float cost = std::hypot( q.x - goal.x, q.y - goal.y ) + ipt * q.speed( ) * ( perched ? 1.f : .2f );
+				if ( cost < best ) {
+					selected = { move, q, true };
+					best = cost;
+				}
+			};
+			for ( float pressure : holds ) {
+				consider( { pressure, duck } );
+				if ( best < .01f || !perched )
+					break;
+			}
+			if ( best >= .01f ) {
+				for ( float gain : { 1.f, 3.f, 6.f } )
+					consider( { std::clamp( gain * ( into / ipt - input.start.closing ), -450.f, 450.f ), duck, false,
+					            std::clamp( gain * ( along / ipt - input.start.along ), -450.f, 450.f ) } );
+			}
+			if ( !selected.valid ) {
+				restore( );
+				return;
+			}
+			if ( perched || best < .15f ) {
+				m_stand_cmd = cmd->m_command_number;
+				m_stand_normal = wall_n;
+			}
+			held = true;
+		}
 		// Intercept the saved landing nearest the projected hull. Replay
 		// its wish first, then correct for the current normal velocity.
 		if ( db_on && !on_ground && !recheck_only && start_vel.m_z < 0.f && fr_acc > .001f ) {
@@ -1682,7 +1773,7 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 			send( command( selected.move ) );
 			if ( steering && !selected.move.keys )
 				m_free_input_cmd = -1;
-			jump_fix = on_ground;
+			jump_fix = on_ground && !stand;
 			if ( jump_fix )
 				m_jump_hop = true;
 			chosen = selected.move;
@@ -1694,7 +1785,7 @@ void n_wall_climb::impl_t::on_create_move( c_user_cmd* cmd )
 				++s_count[ wc_land ];
 				s_count[ wc_flip ] += catch_kind == 2;
 			}
-			branch = landed ? "advanced_land" : "advanced_align";
+			branch = held ? "advanced_stand" : landed ? "advanced_land" : "advanced_align";
 		} else
 			branch = "advanced_keys";
 	} else if ( frozen ) {
