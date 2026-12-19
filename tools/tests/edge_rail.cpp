@@ -25,13 +25,20 @@ struct Replay {
     }
 };
 
-int main() {
+int main(int argc, char**) {
     Replay w;
     std::cout.precision(10);
     auto& s = w.initial;
     s.walk = true;
-    std::cin >> s.o.x >> s.o.y >> s.o.z >> s.v.x >> s.v.y >> s.v.z;
-    out_t r{};
-    descend_rail(w, in_t{}, 10, r);
-    std::cout << "choice " << r.own << ' ' << r.mv.wish << ' ' << r.mv.yaw << std::endl;
+    int cmd = 10;
+    while (std::cin >> s.o.x >> s.o.y >> s.o.z >> s.v.x >> s.v.y >> s.v.z) {
+        if (argc > 1)
+            std::cin >> s.duck >> w.k_acc;
+        out_t r{};
+        w.reset();
+        descend_rail(w, in_t{}, cmd++, r);
+        std::cout << "choice " << r.own << ' ' << r.mv.wish << ' ' << r.mv.yaw << std::endl;
+        if (argc == 1)
+            break;
+    }
 }

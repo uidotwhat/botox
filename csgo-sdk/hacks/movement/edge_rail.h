@@ -16,7 +16,7 @@ namespace n_es
 		using namespace n_es;
 		static rail_t rail;
 		const auto s = w.start( );
-		if ( !s.walk || s.v.z > 0.f || s.duck || in.duck_key || in.jump_exit )
+		if ( !s.walk || in.duck_key || ( s.ground && ( in.jump_exit || s.duck ) ) )
 			return false;
 		const auto dot = []( v3 a, v3 b ) { return a.x * b.x + a.y * b.y; };
 		const auto hull = w.hull( false );
@@ -25,8 +25,29 @@ namespace n_es
 		     ( !s.ground && offset > 0.f && offset < -s.v.z * w.dt + 2.f && dot( s.o, rail.out ) < rail.boundary ) ) {
 			hit_t hit;
 			const float depth = s.ground ? 10.f : std::clamp( -s.v.z * w.dt * 12.f, 64.f, 160.f );
-			if ( !w.trace( mk( s.o.x, s.o.y, s.o.z + 2.f ), mk( s.o.x, s.o.y, s.o.z - depth ), hull.mins, hull.maxs, hit ) ||
-			     hit.start_solid || hit.moves || hit.ladder || hit.n.z < .7f || hit.n.z > .99f )
+			const auto slope_at = [&]( float x, float y, float top, float bottom ) {
+				return w.trace( mk( x, y, top ), mk( x, y, bottom ), hull.mins, hull.maxs, hit ) &&
+				       !hit.start_solid && !hit.moves && !hit.ladder && hit.n.z >= .7f && hit.n.z <= .99f;
+			};
+			// A running jump starts over the approach, often a full platform
+			// away from the bevel. Search the descending arc before steering.
+			bool ahead = false;
+			const float xy = speed_xy( s.v );
+			if ( !s.ground && xy > 150.f && w.pin < 0.f && s.v.z > -350.f ) {
+				const float gravity = -2.f * w.pin / w.dt;
+				const float first = std::max( .06f, 2.f * s.v.z / gravity - .06f );
+				for ( int i = 0; i < 10; ++i ) {
+					const float t = first + i * .06f;
+					const float reach = t * ( 1.f + .5f * ( std::sqrt( 1.f + 900.f * t / ( w.dt * xy * xy ) ) - 1.f ) );
+					const float z = s.o.z + t * ( s.v.z - .5f * gravity * t );
+					if ( slope_at( s.o.x + reach * s.v.x, s.o.y + reach * s.v.y, z + 10.f, z - 48.f ) &&
+					     dot( s.v, hit.n ) > .94f * xy * speed_xy( hit.n ) ) {
+						ahead = true;
+						break;
+					}
+				}
+			}
+			if ( !ahead && ( s.v.z > 0.f || s.duck || !slope_at( s.o.x, s.o.y, s.o.z + 2.f, s.o.z - depth ) ) )
 				return false;
 			const float length = speed_xy( hit.n );
 			if ( length < .1f )
@@ -38,7 +59,7 @@ namespace n_es
 			for ( float sign : { 1.f, -1.f } ) {
 				const v3 out = mk( -sign * down.y, sign * down.x, 0.f );
 				const auto drop = [ & ]( float dist ) {
-					const float x = s.o.x + dist * out.x, y = s.o.y + dist * out.y;
+					const float x = hit.end.x + dist * out.x, y = hit.end.y + dist * out.y;
 					hit_t side;
 					return !w.trace( mk( x, y, hit.end.z + 3.f ), mk( x, y, hit.end.z - 8.f ), hull.mins, hull.maxs, side ) && !side.start_solid;
 				};
@@ -53,8 +74,8 @@ namespace n_es
 					continue;
 				nearest = lo;
 				const float slope = length / hit.n.z;
-				rail = { -1, down, out, dot( s.o, out ) + lo, dot( s.o, down ) + 192.f,
-				         slope, hit.end.z + slope * dot( s.o, down ) };
+				rail = { -1, down, out, dot( hit.end, out ) + lo, dot( hit.end, down ) + 192.f,
+				         slope, hit.end.z + slope * dot( hit.end, down ) };
 				found = true;
 			}
 			if ( !found )
@@ -69,6 +90,39 @@ namespace n_es
 		// early misses the deflection, too late puts the hull on ground.
 		const float height = s.o.z + rail.slope * dot( s.o, rail.down ) - rail.height;
 		const float fall = -( s.v.z + w.pin + speed * rail.slope ) * w.dt;
+		if ( !s.ground && speed > 150.f && gap >= -4.f && w.pin < 0.f && w.k_acc > 0.f ) {
+			// A perpendicular 30 u/s air step also moves the predicted
+			// contact farther down the incline. Account for that during ascent.
+			const float g = -2.f * w.pin / w.dt;
+			const float gain = 450.f / ( speed * w.dt );
+			const float gravity = std::max( .75f * g, g - gain * rail.slope );
+			const float vz = s.v.z + speed * rail.slope;
+			const float disc = vz * vz + 2.f * gravity * height;
+			const float ticks = ( vz + std::sqrt( std::max( disc, 0.f ) ) ) / ( gravity * w.dt );
+			if ( disc >= 0.f && ticks > 1.f && w.sims_left( ) > 1 ) {
+				// A shallow sweep needs room to hit the slope before the hull
+				// clears its side. Leave at most one air acceleration step.
+				const float impact_fall = fall + std::floor( ticks ) * g * w.dt * w.dt;
+				const float hold = ticks < 6.f && impact_fall < 3.f ? std::min( .4f, 27.f * w.dt ) : .18f;
+				const float lateral = dot( s.v, rail.out );
+				auto wish = downhill::approach( speed, lateral, gap - hold, ticks, w.dt, w.k_acc );
+				if ( !s.duck && ticks < 6.f && impact_fall < 3.f )
+					downhill::settle( speed, lateral, gap, height, s.v.z, rail.slope, g, w.dt, w.k_acc, wish );
+				const float x = wish.forward * rail.down.x + wish.out * rail.out.x;
+				const float y = wish.forward * rail.down.y + wish.out * rail.out.y;
+				const mv_t trial{ atan2f( y, x ) * k_rad, hypotf( x, y ) };
+				w.reset( );
+				const auto q = w.sim( trial );
+				if ( q.walk && !q.ground && dot( q.v, rail.down ) > 0.f ) {
+					rail.cmd = cmd;
+					r = { true, false, trial, 'D' };
+					return true;
+				}
+				w.reset( );
+			}
+		}
+		if ( s.v.z > 0.f || s.duck )
+			return false;
 		if ( !s.ground && fall > .5f && height > 0.f && height <= 160.f ) {
 			edge_t edge{};
 			edge.n = rail.out;
@@ -77,7 +131,7 @@ namespace n_es
 			// Rank exits by the downhill velocity that survives both ticks.
 			float best = speed + 1.f;
 			mv_t exit{};
-			for ( float outside : { .15f, .4f, .25f, .08f, .03f, .01f, .001f } ) {
+			for ( float outside : { .001f, .01f, .03f, .08f, .15f, .25f, .4f } ) {
 				if ( w.sims_left( ) < 2 )
 					break;
 				const float target = crossing ? -outside : .18f;
@@ -95,7 +149,9 @@ namespace n_es
 					continue;
 				const auto next = w.sim( mv_t{} );
 				const float retained = std::min( dot( q.v, rail.down ), dot( next.v, rail.down ) );
-				if ( next.walk && !next.ground && retained > best ) {
+				// Prefer the smaller outward step when the gains only differ by rounding.
+				const float improvement = best > speed + 1.f ? .1f : 0.f;
+				if ( next.walk && !next.ground && retained > best + improvement ) {
 					best = retained;
 					exit = trial;
 				}
