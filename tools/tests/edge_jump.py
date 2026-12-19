@@ -3,6 +3,7 @@
 Generate one command sequence per takeoff, then replay each sequence with
 small shifts along the run-up. The replay count measures command tolerance.
 """
+import math
 import subprocess
 import sys
 from wall_climb_mirage import Lab, Cmd, Job, IN_JUMP, ROOT
@@ -70,8 +71,14 @@ def jump(lab, origin, velocity, count, width):
 
 
 if __name__ == '__main__':
+    # The reported coordinates are eye positions. Aim across the trim
+    # toward the ramp rather than starting directly over its boundary.
+    yaw = math.atan2(-1141.10 + 937.38, 1638.26 - 1625.04)
     cases = {
-        "de_nuke": [([(1634.04, -859.46, -301.96875)], (0, -250, 0), 1.)],
+        "de_nuke": [
+            ([(1625.04, -937.38, -301.91)], (250*math.cos(yaw), 250*math.sin(yaw), 0), 1.),
+            ([(1634.04, -859.46, -301.96875)], (0, -250, 0), 1.),
+        ],
         "de_mirage": [
             ([(1195.4, -39.65 + i*.05, -163.96875) for i in range(4)], (0, 286, 0), .05),
             ([(1196.2, 15.6 + i*.1, -163.96875) for i in range(5)], (0, 280, 0), .1),

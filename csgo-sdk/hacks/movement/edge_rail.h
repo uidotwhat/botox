@@ -36,15 +36,26 @@ namespace n_es
 			if ( !s.ground && xy > 150.f && w.pin < 0.f && s.v.z > -350.f ) {
 				const float gravity = -2.f * w.pin / w.dt;
 				const float first = std::max( .06f, 2.f * s.v.z / gravity - .06f );
-				for ( int i = 0; i < 10; ++i ) {
-					const float t = first + i * .06f;
-					const float reach = t * ( 1.f + .5f * ( std::sqrt( 1.f + 900.f * t / ( w.dt * xy * xy ) ) - 1.f ) );
-					const float z = s.o.z + t * ( s.v.z - .5f * gravity * t );
-					if ( slope_at( s.o.x + reach * s.v.x, s.o.y + reach * s.v.y, z + 10.f, z - 48.f ) &&
-					     dot( s.v, hit.n ) > .94f * xy * speed_xy( hit.n ) ) {
+				// Air strafes can put the projected centre just off the open side.
+				// Try the centre first, then the two sides of the player's hull.
+				for ( float side : { 0.f, 16.f, -16.f } ) {
+					for ( int i = 0; i < 10; ++i ) {
+						const float t = first + i * .06f;
+						const float reach = t * ( 1.f + .5f * ( std::sqrt( 1.f + 900.f * t / ( w.dt * xy * xy ) ) - 1.f ) );
+						const float z = s.o.z + t * ( s.v.z - .5f * gravity * t );
+						if ( !slope_at( s.o.x + reach * s.v.x - side * s.v.y / xy,
+						                s.o.y + reach * s.v.y + side * s.v.x / xy, z + 10.f, z - 48.f ) ||
+						     dot( s.v, hit.n ) <= .94f * xy * speed_xy( hit.n ) )
+							continue;
+						// Prefer a landing over the next stair seen high above the arc.
+						const float closing = gravity * t - s.v.z - dot( s.v, hit.n ) / hit.n.z;
+						if ( closing < 0.f || z - hit.end.z > 10.f + .09f * closing )
+							continue;
 						ahead = true;
 						break;
 					}
+					if ( ahead )
+						break;
 				}
 			}
 			if ( !ahead && ( s.v.z > 0.f || s.duck || !slope_at( s.o.x, s.o.y, s.o.z + 2.f, s.o.z - depth ) ) )
@@ -53,6 +64,20 @@ namespace n_es
 			if ( length < .1f )
 				return false;
 			const v3 down = mk( hit.n.x / length, hit.n.y / length, 0.f );
+			// A diagonal approach can project onto the opposite trim. Search
+			// from the player's side if the same plane reaches that far.
+			if ( ahead ) {
+				const v3 across = mk( -down.y, down.x, 0.f );
+				const float drift = dot( s.o, across ) - dot( hit.end, across );
+				if ( std::fabs( drift ) > 1.f ) {
+					const auto original = hit;
+					if ( !slope_at( hit.end.x + drift * across.x, hit.end.y + drift * across.y,
+					                hit.end.z + 2.f, hit.end.z - 2.f ) ||
+					     std::fabs( hit.end.z - original.end.z ) > .1f ||
+					     dot( hit.n, original.n ) + hit.n.z * original.n.z < .9999f )
+						hit = original;
+				}
+			}
 			// A stair trim has a free side. A broad ramp must stay manual.
 			bool found = false;
 			float nearest = 33.f;
@@ -70,9 +95,10 @@ namespace n_es
 					const float mid = ( lo + hi ) * .5f;
 					( drop( mid ) ? hi : lo ) = mid;
 				}
-				if ( lo >= nearest )
+				const float distance = dot( hit.end, out ) + lo - dot( s.o, out );
+				if ( distance < -8.f || std::fabs( distance ) >= nearest )
 					continue;
-				nearest = lo;
+				nearest = std::fabs( distance );
 				const float slope = length / hit.n.z;
 				rail = { -1, down, out, dot( hit.end, out ) + lo, dot( hit.end, down ) + 192.f,
 				         slope, hit.end.z + slope * dot( hit.end, down ) };
@@ -88,7 +114,10 @@ namespace n_es
 			return false;
 		// Touch the slope before crossing its exposed side. Leaving too
 		// early misses the deflection, too late puts the hull on ground.
-		const float height = s.o.z + rail.slope * dot( s.o, rail.down ) - rail.height;
+		// During an automatic crouch jump the smaller hull raises the feet.
+		// Plan for the standing hull that will reach the ramp on release.
+		const float lift = s.duck ? .5f * ( hull.maxs.z - w.hull( true ).maxs.z ) : 0.f;
+		const float height = s.o.z - lift + rail.slope * dot( s.o, rail.down ) - rail.height;
 		const float fall = -( s.v.z + w.pin + speed * rail.slope ) * w.dt;
 		if ( !s.ground && speed > 150.f && gap >= -4.f && w.pin < 0.f && w.k_acc > 0.f ) {
 			// A perpendicular 30 u/s air step also moves the predicted
@@ -103,9 +132,26 @@ namespace n_es
 				// A shallow sweep needs room to hit the slope before the hull
 				// clears its side. Leave at most one air acceleration step.
 				const float impact_fall = fall + std::floor( ticks ) * g * w.dt * w.dt;
-				const float hold = ticks < 6.f && impact_fall < 3.f ? std::min( .4f, 27.f * w.dt ) : .18f;
+				const bool late = ticks < 3.f && ticks - std::floor( ticks ) > .78f;
+				const float hold = ( ticks < 6.f && impact_fall < 3.f ) || late ? std::min( .4f, 27.f * w.dt ) : .18f;
 				const float lateral = dot( s.v, rail.out );
-				auto wish = downhill::approach( speed, lateral, gap - hold, ticks, w.dt, w.k_acc );
+				// On long approaches get beside the rail before the apex.
+				// Aim slightly inside until the last few air strafes.
+				const bool approach = ticks > 5.f && rail.slope < .5f;
+				auto wish = downhill::approach( speed, lateral, gap - ( approach ? 1.f : hold ),
+				                                 approach ? 8.f : ticks, w.dt, w.k_acc );
+				// Full strafes can move the impact past the last airborne tick.
+				// Coast inside the trim when that would leave too little time
+				// to clear the side. Reserve the final five ticks for the exit.
+				if ( approach && ticks > 8.f && ticks < 33.f && gap > .5f && gap < 4.f && std::fabs( lateral ) < 32.f ) {
+					const float n = std::floor( ticks - .35f );
+					const float t = n * w.dt;
+					const float air = ( n - 5.f ) * w.dt;
+					const float next_fall = ( g * ( t + .5f * w.dt ) - vz ) * w.dt;
+					const float sweep = height + ( vz - .5f * g * t ) * t + .5f * rail.slope * gain * air * air;
+					if ( sweep > .67f * next_fall )
+						wish = downhill::approach( speed, lateral, gap - 1.f, 4.f, w.dt, w.k_acc );
+				}
 				if ( !s.duck && ticks < 6.f && impact_fall < 3.f )
 					downhill::settle( speed, lateral, gap, height, s.v.z, rail.slope, g, w.dt, w.k_acc, wish );
 				const float x = wish.forward * rail.down.x + wish.out * rail.out.x;

@@ -7,7 +7,7 @@ struct Replay {
     st_t initial{};
     int step = 0;
     st_t start() const { return initial; }
-    hull_t hull(bool) const { return {}; }
+    hull_t hull(bool duck) const { return {{-16,-16,0}, {16,16,duck ? 54.f : 72.f}}; }
     int sims_left() const { return 64; }
     void reset() { step = 0; }
     bool trace(v3 a, v3 b, v3, v3, hit_t& h) {
@@ -36,7 +36,15 @@ int main(int argc, char**) {
             std::cin >> s.duck >> w.k_acc;
         out_t r{};
         w.reset();
-        descend_rail(w, in_t{}, cmd++, r);
+        in_t in{};
+        in.advanced = in.ebanat = in.autostrafe = in.avoid_loss = in.stance = true;
+        in.turn = 15.f;
+        in.range = 96.f;
+        in.reach = 6.f;
+        in.keys = true;
+        in.wx = s.v.x;
+        in.wy = s.v.y;
+        descend_rail(w, in, cmd++, r);
         std::cout << "choice " << r.own << ' ' << r.mv.wish << ' ' << r.mv.yaw << std::endl;
         if (argc == 1)
             break;

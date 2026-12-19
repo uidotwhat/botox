@@ -494,9 +494,16 @@ bool edge_surf_online( c_user_cmd* cmd, bool& pinned, bool& held )
 	/* "texture bug after": your own key only ( eb paths + air align's ledge handoff end at their pin ) */
 	in.chain            = GET_VARIABLE( g_variables.m_edge_surf_texture_bug, bool ) && edge_surf_key_down( );
 	n_es::out_t r{};
-	if ( in.advanced && !in.takeover && ( ground || !s_mem.sent_pin ) && n_es::descend_rail( w, in, cmd->m_command_number, r ) ) {
+	const bool taking_off = ground && ( g_movement.m_user_buttons_raw & in_jump );
+	const bool descending = in.advanced && !in.takeover && !taking_off && ( ground || !s_mem.sent_pin ) &&
+	                        n_es::descend_rail( w, in, cmd->m_command_number, r );
+	if ( descending ) {
 		n_es::new_fall( s_mem );
 		s_mem.tb_chain = false;
+		if ( debug )
+			botox_dbg_log( "ESURF rail cmd=%d start=%.3f,%.3f,%.3f speed=%.2f wish=%.2f yaw=%.2f",
+			               cmd->m_command_number, start.m_origin.m_x, start.m_origin.m_y, start.m_origin.m_z,
+			               start.m_velocity.length_2d( ), r.mv.wish, r.mv.yaw );
 	} else if ( ground ) {
 		w.reset( );
 		n_es::new_fall( s_mem );
@@ -540,7 +547,7 @@ bool edge_surf_online( c_user_cmd* cmd, bool& pinned, bool& held )
 		if ( r.pin )
 			g_edge_surf_pin_cmd = cmd->m_command_number;
 	}
-	g_edge_surf_latch_cmd = s_mem.own ? cmd->m_command_number : -1;
+	g_edge_surf_latch_cmd = descending || s_mem.own ? cmd->m_command_number : -1;
 	s_es_sent             = { cmd->m_command_number, cmd->m_buttons, cmd->m_view_point.m_y, cmd->m_forward_move, cmd->m_side_move };
 	return true;
 }
